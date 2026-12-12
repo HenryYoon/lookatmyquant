@@ -269,6 +269,33 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
 - **Batching and prompt caching:** For Inkling on Apple Silicon MLX, `lamq serve` runs continuous batching by default (`--max-batch 32`) with paged KV pools, automatic zero-copy shared-prefix reuse on loopback (`--no-prefix-cache` disables it), interleaved chunked prefill (`--prefill-step 512`), and load-adaptive DSpark (`--dspark-max-batch 4`). Pass `--max-batch 1` for single-stream serving, where `--prompt-cache N` keeps up to `N` in-memory KV snapshots and `--prompt-cache-dir PATH` persists incremental deltas to disk across restarts (capped by `--prompt-cache-gb`, default `20`; passing `--prompt-cache-dir` selects single-stream mode automatically). Prefix and prompt caching are disabled when auth or non-loopback binding is active. In Python, pass `prompt_cache=PromptCache()` from `runtime_mlx.inkling` to `stream_dspark` or `stream_serial`.
 - **Limits, guard, and auth:** `--context` (default `32768`) caps prompt plus completion with llama.cpp's context-overflow error for agent compaction; requests cap at 1 MiB JSON and return HTTP 503 when all admission slots are full. A stateless tool-loop repetition guard is enabled by default (`--no-repeat-guard` or `LAMQ_REPEAT_GUARD=0` disables it). The server binds to `127.0.0.1` by default; set `LAMQ_API_KEY` to require bearer / `x-api-key` auth (required for network listeners; put a TLS-terminating proxy in front on untrusted networks).
 
+### LoRA Training and Adapters
+
+Low-rank adaptation (LoRA) trains only the adapter matrices. The frozen base weights stay compressed during training and inference on Apple Silicon (MLX) and NVIDIA GPUs (PyTorch/CUDA). Both runtimes support `lamq.json`, `opgraph-packed-1`, `turbo4-packed-1`, `qwen4-packed-1`, and `inkling2-packed`.
+
+Replace `<model>` with a local folder or Hugging Face repo ID. Each line in `train.jsonl` is a JSON object with `text`, a `prompt` and `completion` pair, or chat `messages`. Training saves a Hugging Face PEFT adapter by default.
+
+```bash
+lamq lora train <model> --data train.jsonl --output ./my_lora -r 8
+lamq lora info ./my_lora
+lamq lora convert ./my_lora ./my_lora_mlx --to mlx
+lamq generate <model> --adapter ./my_lora -p "Your prompt"
+```
+
+Repeat `--adapter PATH[:SCALE]` to stack adapters and scale each one in `lamq generate` or `lamq serve`. On MLX, `--adapter-q8` quantizes adapters to 8 bits for `opgraph-packed-1` models.
+
+`runtime_cuda.load_lamq_torch` returns a PyTorch model and tokenizer for `lamq.json`, `opgraph-packed-1`, and `turbo4-packed-1`. The model is compatible with unmodified Hugging Face `peft.get_peft_model`, `PeftModel.from_pretrained`, and TRL’s `SFTTrainer`.
+
+These measurements cover rank-8 adapters (alpha 16) on all layers with gradient checkpointing and one 512-token sequence per batch.
+
+| Model | Hardware | Peak training memory (GB) | Training speed (tokens/s) |
+|---|---|---:|---:|
+| Qwen3.5-4B | NVIDIA L4 | 3.075 | 114.2 |
+| Gemma 4 E2B | Apple M5 Max | 6.747 | 619.8 |
+| Qwen4-35B-A3B | Apple M5 Max | 21.380 | 87.9 |
+
+On the Apple M5 Max, the same Qwen3.5-4B run used 9.498 GB at 686.2 tokens/s.
+
 ### Sentinel monitoring (`lamq audit`)
 
 `runtime_mlx/sentinel.py` is an opt-in sidecar monitor built on `fast_q35` that detects covert code backdoors, deceptive responses, sandbagging, and emergent misalignment using any of the four published [Sentinel checkpoints](#sentinel-08b-to-9b-local-deception-monitors-039-gb-to-45-gb) (`0.39 GB` to `4.5 GB`, each bundling a 4-bit `Qwen3.5-Base` backbone and a hot-swappable 8-bit Auditor LoRA cartridge via `LoRACartridgeBank`, <0.1 ms swap; see [the Sentinel paper](https://lookatmyquant.com/sentinel/)).
@@ -400,6 +427,8 @@ python run_batch.py --list
 | `math_bench.py`, `math_eval.py`, `text_kl.py` | Exact-answer math benchmark, runner, and text KL evaluation |
 | `gguf_compiler.py`, `public_eval.py`, `eval_tasks.py` | llama.cpp GGUF compiler, public quantization scorer, and task benchmarks |
 | `pyproject.toml`, `runtime_mlx/runtime.py`, `runtime_mlx/cli.py` | Installable runtime package, unified `load` / `Runtime` Python API, and `lamq` CLI |
+| `runtime_mlx/lora.py`, `runtime_mlx/lora_io.py`, `runtime_mlx/chunk_gdn.py` | MLX LoRA training, shared adapter and dataset loaders, and differentiable chunkwise GatedDeltaNet |
+| `runtime_cuda/lamq_torch.py`, `runtime_cuda/lora.py` | Compressed PyTorch layers, LoRA training, and inference adapters |
 | `runtime_mlx/server.py`, `runtime_mlx/prompt_cache_disk.py`, `runtime_mlx/chat.html` | `lamq serve` HTTP server (OpenAI + Anthropic endpoints), disk prompt cache, and `--ui` chat page |
 | `lamq_export.py`, `runtime_mlx/lamq.py`, `runtime_mlx/model.py` | `lamq.json` exporter and Apple Silicon MLX runner for Lloyd–Max and trellis plans |
 | `runtime_mlx/fast_q35.py`, `runtime_mlx/block_q35.py`, `runtime_mlx/block_argmax_q35.py`, `runtime_mlx/pack_dense.py`, `runtime_mlx/modal_pack.py` | Packed Qwen3.5-4B / Qwen3.8-27B MLX runtime (serial, block-8/16, hot-swappable `LoRACartridgeBank`), and dense packer |
@@ -426,6 +455,8 @@ OPGRAPH_DEVICE=cpu python -m unittest discover -s tests
 ```
 
 Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests/test_codes.py`, `tests/test_elements.py`, `tests/test_nested.py`, `tests/test_rowgroup_alloc.py`, `tests/test_reallocation.py`, `tests/test_compiler_upgrades.py`.
+
+`runtime_mlx/test_chunk_gdn.py` and `runtime_mlx/test_lora_mlx.py` check MLX gradients and training. `runtime_cuda/tests/test_lora_cuda.py` covers PyTorch, PEFT, and TRL. `tests/test_lora_io.py` and `tests/test_lora_cli_e2e.py` check adapter conversion, training, generation, and serving.
 
 **Apple Silicon (MLX) tests:**
 
