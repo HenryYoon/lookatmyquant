@@ -315,8 +315,8 @@ _qwen4_swiglu_rht512_k = L._make_rot_pow2_kernel("qwen4_swiglu_rht512", """
     inline float rot_read(const device T* gu, uint row, uint n, uint i) {
         const uint idx = row * (2 * n) + i;
         const T g = gu[idx];
-        // Match MLX Sigmoid and round each product in the activation dtype.
-        const auto z = 1 / (1 + metal::exp(metal::abs(g)));
+        // Match MLX Sigmoid's precise exponential before rounding each product.
+        const auto z = 1 / (1 + metal::precise::exp(metal::abs(g)));
         const T sigmoid = g < 0 ? z : 1 - z;
         const T silu = g * sigmoid;
         const T mid = silu * gu[idx + n];
