@@ -17,6 +17,7 @@ import functools
 import json
 import math
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,42 +27,34 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from safetensors.torch import load_file
+from torch import nn
+
+from ..lora import _NativeTrainingModel
+from .reference import PackedExperts
 
 from ..format_metadata import FMT_ID, FMT_PARAMS, NVFP4_FID
 from .artifacts import layer_lut_overrides, load_arrays, open_packed, packed_path
-from .attention import (
-    decode_attention,
-    decode_attention_k2v1_twotier,
-    decode_attention_lm,
-    k2_lookahead_prob_score,
-    merge_q8_prefill_slabs_cuda,
-    prefill_attention_kv,
-    prefill_attention_kv_lm,
-    prefill_attention_q8_slab_online,
-)
-from .conv import (
-    KV_MODE_IDS,
-    conv4_,
-    default_rht_signs,
-    dyn_conv4_,
-    kv_conv_quant_k2v1_,
-    kv_conv_write_,
-    kv_conv_write_lm_,
-    lm_bytes_per_head,
+from .formats import (
+    decode_lm,
+    decode_trellis,
+    rht_in,
+    rht_in_stack,
+    rht_out,
+    rht_out_stack,
 )
 from .k2v1_cache import CudaK2V1Slot, SharedPrefillSlabs
 from .kv_policy import (
-    _default_global_kv_mode, _normalize_kv_mode, _slot_is_sliding, _slot_phys_layer,
-    parse_kv_mode, resolve_inkling_cuda_kv_mode, sliding_cache_capacity,
+    _default_global_kv_mode,
+    _normalize_kv_mode,
+    _slot_is_sliding,
+    _slot_phys_layer,
+    parse_kv_mode,
+    resolve_inkling_cuda_kv_mode,
+    sliding_cache_capacity,
 )
-from .fused import block_attn_res_fused, message_gates_fused
 from .packed_modules import FastPackedLinear, FastPackedLMHead, _Mat, _signs, _t
-from .formats import decode_lm, decode_trellis, rht_in, rht_in_stack, rht_out, rht_out_stack
-from .gemv import DenseStageGEMV, MoESideGEMV
-from .rht import rht
 from .schema import validate_packed_dir
 from .tuning import tuning_for
-from .triton_kernels import SMALL_BLOCK_T, group_by_expert, packed_matmul, prefill_block_t
 
 
 @dataclass
@@ -445,6 +438,8 @@ class Inkling2Cache:
     - `pos` lives on the device so a captured CUDA decode graph replays at any sequence length without host sync.
     """
 
+    adapter_id: str | None = None
+
     def __init__(
         self,
         cfg: Inkling2Config,
@@ -457,6 +452,8 @@ class Inkling2Cache:
         shared_loop_kv: bool | None = None,
         global_kv_plan: str | dict | None = None,
     ):
+        from .conv import default_rht_signs, lm_bytes_per_head
+
         self.cfg, self.capacity, self.device = cfg, int(capacity), device
         self.prefill_chunk = int(prefill_chunk)
         if kv_vram_cells is None:
@@ -728,6 +725,7 @@ class Inkling2Cache:
             "tensors": tensors,
             "meta": {
                 "seq_len": L,
+                "adapter_id": self.adapter_id,
                 "global_kv_mode": self.global_kv_mode,
                 "global_kv_plan": self.global_kv_plan_str,
                 "shared_loop_kv": self.shared_loop_kv,
@@ -741,6 +739,8 @@ class Inkling2Cache:
     def restore_from_snapshot(self, snap: dict) -> None:
         """Restore active KV + conv state from a `snapshot_cpu()` dict."""
         meta = snap["meta"]
+        if meta.get("adapter_id") != self.adapter_id:
+            raise ValueError("The prompt snapshot belongs to a different adapter. Start with an empty prompt cache.")
         if meta["global_kv_mode"] != self.global_kv_mode:
             raise ValueError(f"snapshot kv mode {meta['global_kv_mode']!r} != cache {self.global_kv_mode!r}")
         if bool(meta.get("shared_loop_kv", False)) != self.shared_loop_kv:
@@ -776,9 +776,13 @@ class Inkling2Cache:
         self.pos.fill_(L)
 
     def conv(self, slot: int, idx: int, x: torch.Tensor, w_kc: torch.Tensor) -> torch.Tensor:
+        from .conv import conv4_
+
         return conv4_(self.conv_state[slot][idx], x, w_kc)
 
     def dyn_conv(self, slot: int, idx: int, x, dyn_in, st_hdk, proj_w) -> torch.Tensor:
+        from .conv import dyn_conv4_
+
         return dyn_conv4_(self.conv_state[slot][idx], x, dyn_in, st_hdk, proj_w)
 
 
@@ -793,9 +797,11 @@ class PackedMoE:
     """Sigmoid top-8 router + packed experts. Small batches use one block per (token, expert) pair, built on the
     device without a host sync (capturable); large batches group pairs by expert first."""
 
-    BLOCK_T = SMALL_BLOCK_T
-
     def __init__(self, arrays, luts, router_w, router_bias, cfg: Inkling2Config, device):
+        from .gemv import MoESideGEMV
+        from .triton_kernels import SMALL_BLOCK_T
+
+        self.BLOCK_T = SMALL_BLOCK_T
         self.cfg = cfg
         self.router_w = router_w.float()
         self.router_bias = router_bias.float()
@@ -867,6 +873,8 @@ class PackedMoE:
 
     def _side(self, side: str, x: torch.Tensor | None, x_raw: torch.Tensor, eids: torch.Tensor, x_div: int, grouped: bool) -> torch.Tensor:
         """`x` the rotated input (trellis experts; None if the side has none), `x_raw` the unrotated one (NVFP4)."""
+        from .triton_kernels import group_by_expert, packed_matmul, prefill_block_t
+
         m, n, mats = self.sides[side]
         nv = self.nvfp4.get(side)
         P = eids.numel()
@@ -894,6 +902,8 @@ class PackedMoE:
         return y
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:
+        from .rht import rht
+
         T = h.shape[0]
         K = self.cfg.num_experts_per_tok
         idx, w = self.route(h)
@@ -923,8 +933,20 @@ class PackedMoE:
 
 # ----------------------------------------------------------------------------- Decoder layer
 
+_ATTENTION_PROJECTIONS = {
+    "q_lin": "self_attn.q_proj.linear",
+    "k_lin": "self_attn.k_proj.linear",
+    "v_lin": "self_attn.v_proj.linear",
+    "o_lin": "self_attn.o_proj.linear",
+    "o_gate": "self_attn.o_proj.gate_proj",
+    "rel_lin": "self_attn.relative_position_bias.linear",
+}
+
+
 class PackedDecoderLayer:
     def __init__(self, i: int, cfg: Inkling2Config, packed_dir: Path, luts, st: dict[str, torch.Tensor], device):
+        from .gemv import DenseStageGEMV
+
         self.i, self.cfg = i, cfg
         self.is_sliding = i in cfg.local_layer_ids
         self.is_loop = cfg.loop_start <= i < cfg.loop_end
@@ -936,13 +958,8 @@ class PackedDecoderLayer:
         overrides = layer_lut_overrides(packed_dir, stem, arrays)
         if overrides:
             luts = luts | {fmt: _t(table, device) for fmt, table in overrides.items()}
-        lin = lambda name: FastPackedLinear(meta["linears"][name], arrays, luts, device)  # noqa: E731
-        self.q_lin = lin("self_attn.q_proj.linear")
-        self.k_lin = lin("self_attn.k_proj.linear")
-        self.v_lin = lin("self_attn.v_proj.linear")
-        self.o_lin = lin("self_attn.o_proj.linear")
-        self.o_gate = lin("self_attn.o_proj.gate_proj")
-        self.rel_lin = lin("self_attn.relative_position_bias.linear")
+        for attr, name in _ATTENTION_PROJECTIONS.items():
+            setattr(self, attr, FastPackedLinear(meta["linears"][name], arrays, luts, device))
         # the five matrices reading the attention input share one rotation launch (one sign vector each)
         self.in_stage = [self.q_lin, self.k_lin, self.v_lin, self.rel_lin, self.o_gate]
         self.in_signs = torch.stack([l.signs_in for l in self.in_stage])
@@ -986,9 +1003,13 @@ class PackedDecoderLayer:
     def _in_stage(self, q_in, k_in, v_in):
         """q, k, v, relative-bias and gate projections: one stacked input rotation, five packed matmuls, the output
         rotations batched by size."""
-        xs = torch.stack([q_in, k_in, v_in, q_in, q_in]) if k_in is not q_in else q_in[None].expand(5, -1, -1)
+        inputs = (q_in, k_in, v_in, q_in, q_in)
+        if torch.is_grad_enabled() and any(x.requires_grad for x in inputs):
+            # Fused inference kernels have no backward. Each projection recomputes its own base.
+            return [linear(x) for linear, x in zip(self.in_stage, inputs)]
+        xs = q_in[None].expand(5, -1, -1) if q_in is k_in is v_in else torch.stack(inputs)
         x_rot = rht_in_stack(xs, self.in_signs)
-        if xs.shape[1] == 1:  # decode: the five matrices in one launch
+        if xs.shape[1] == 1 and self.in_dense is not None:  # decode: the five matrices in one launch
             ys = [y[None] for y in self.in_dense.split(self.in_dense(x_rot[:, 0]))]
         else:
             ys = [l.mat(x_rot[j]) for j, l in enumerate(self.in_stage)]
@@ -999,6 +1020,9 @@ class PackedDecoderLayer:
                 rot = rht_out_stack(torch.stack([ys[j] for j in js]), self.out_signs[m])
                 for i, j in enumerate(js):
                     ys[j] = rot[i]
+        for j, linear in enumerate(self.in_stage):
+            if linear.user_loras:
+                ys[j] = linear.apply_user_loras(inputs[j], ys[j])
         return ys
 
     def _msg_gate(self, name, h, msg):
@@ -1006,6 +1030,8 @@ class PackedDecoderLayer:
 
     def approx_q(self, h: torch.Tensor, block_states: list[torch.Tensor], pos: torch.Tensor, messages=None) -> torch.Tensor:
         """Compute approximate global query `[H, D]` from residual state `h` two layers ahead (only Q projection)."""
+        from .fused import block_attn_res_fused, message_gates_fused
+
         cfg, eps = self.cfg, self.cfg.rms_norm_eps
         h0 = h[:1]
         bs0 = [b[:1] for b in block_states]
@@ -1016,8 +1042,9 @@ class PackedDecoderLayer:
             m0 = messages[0][:1]
             gated = message_gates_fused(q_h[None], m0[None], *(w[0:1] for w in self.qkv_gate))[0]
             q_in = norm_f(gated, self.q_in_ln, eps)
-        if self._dense_in_w is not None:
+        if getattr(self, "_dense_in_w", None) is not None:
             q_raw = F.linear(q_in.to(self._dense_in_w.dtype), self._dense_in_w[: self._q_m]).float()
+            q_raw = self.q_lin.apply_user_loras(q_in, q_raw)
         else:
             q_raw = self.q_lin(q_in)
         pos0 = pos[:1]
@@ -1025,9 +1052,21 @@ class PackedDecoderLayer:
         return q[0]
 
     def __call__(self, h, block_states, pos, cache: Inkling2Cache, slot: int, messages=None, decode: bool = False):
+        from .attention import (
+            decode_attention,
+            decode_attention_k2v1_twotier,
+            decode_attention_lm,
+            merge_q8_prefill_slabs_cuda,
+            prefill_attention_kv,
+            prefill_attention_kv_lm,
+            prefill_attention_q8_slab_online,
+        )
+        from .conv import kv_conv_quant_k2v1_, kv_conv_write_, kv_conv_write_lm_
+        from .fused import block_attn_res_fused, message_gates_fused
+
         cfg, eps = self.cfg, self.cfg.rms_norm_eps
         T = h.shape[0]
-        nq, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+        nkv = cfg.num_key_value_heads
         full = not self.is_sliding
         block_residual = h
 
@@ -1221,7 +1260,14 @@ class PackedDecoderLayer:
 # ----------------------------------------------------------------------------- Model
 
 class Inkling2LoopPacked:
-    """The packed Inkling-2-Mini text model on one CUDA device."""
+    """Packed CUDA inference. Projections and the head support gradients independently.
+
+    The cached decoder, convolutions and routed expert kernels are inference-only.
+    Switch adapters between requests and discard caller-owned decode graphs, KV caches
+    and prompt snapshots before reuse. Direct graph replay bypasses Python checks.
+    """
+
+    _adapter_id: str | None = None
 
     def __init__(
         self,
@@ -1233,6 +1279,8 @@ class Inkling2LoopPacked:
         global_kv_mode: str | None = None,
     ):
         from runtime_mlx.inkling_codec import build_latin_codec_mask, resolve_codec
+
+        from .gemv import DenseStageGEMV
 
         self.packed_dir = Path(packed_dir)
         self.device = torch.device(device)
@@ -1273,6 +1321,37 @@ class Inkling2LoopPacked:
             self.head_dense = DenseStageGEMV([_mat_spec(mat) for mat in self.lm_head.mats], cfg.hidden_size,
                                              x_rows=list(range(len(self.lm_head.mats))))
 
+    def named_lora_targets(self):
+        """Each physical attention projection is shared by all its loop visits."""
+        for i, layer in enumerate(self.layers):
+            for attr, name in _ATTENTION_PROJECTIONS.items():
+                yield f"layers.{i}.{name}", getattr(layer, attr)
+
+    def attach_adapter(self, loaded_adapters) -> int:
+        """Validate all adapter pairs before replacing the active set."""
+        from ..lora import _adapter_pairs
+
+        linears = dict(self.named_lora_targets())
+        targets = {
+            name: (linear.in_features, linear.out_features, linear.signs_in.device)
+            for name, linear in linears.items()
+        }
+        pairs = list(_adapter_pairs(loaded_adapters, targets))
+        self.clear_adapters()
+        for name, _, a, b in pairs:
+            linears[name].user_loras.append((a, b))
+        if pairs:
+            self._adapter_id = uuid.uuid4().hex
+        return len(pairs)
+
+    def clear_adapters(self) -> None:
+        if self._adapter_id is not None and self.device.type == "cuda":
+            # A caller-owned graph may still have kernels reading the old factors.
+            torch.cuda.synchronize(self.device)
+        for _, linear in self.named_lora_targets():
+            linear.user_loras.clear()
+        self._adapter_id = None
+
     def _build_embedding(self, luts) -> torch.Tensor:
         """Dense bf16 `[V, H]` table in the original basis, decoded once (0.9 GB)."""
         meta = json.loads((self.packed_dir / "embed_meta.json").read_text())
@@ -1308,16 +1387,23 @@ class Inkling2LoopPacked:
         shared_loop_kv: bool | None = None,
         global_kv_plan: str | dict | None = None,
     ) -> Inkling2Cache:
-        return Inkling2Cache(
+        cache = Inkling2Cache(
             self.cfg, capacity, self.device,
             global_kv_mode=self.global_kv_mode if global_kv_mode is None else global_kv_mode,
             kv_vram_cells=kv_vram_cells, prefill_chunk=prefill_chunk,
             shared_loop_kv=shared_loop_kv, global_kv_plan=global_kv_plan,
         )
+        cache.adapter_id = self._adapter_id
+        return cache
 
     @torch.no_grad()
     def hidden(self, ids: torch.Tensor, cache: Inkling2Cache, pos: torch.Tensor, decode: bool = False, tap_visits=()):
         """Final hidden states `[T, H]` for token ids `[T]` at positions `pos` `[T]` (int32, on device)."""
+        if cache.adapter_id != self._adapter_id:
+            raise ValueError("Adapters changed. Create a new Inkling cache and decode graph.")
+        from .attention import k2_lookahead_prob_score
+        from .fused import block_attn_res_fused
+
         cfg = self.cfg
         h = norm_f(self.embed[ids.long()], self.embed_norm_w, cfg.rms_norm_eps)
         blocks: list[torch.Tensor] = []
@@ -1385,10 +1471,10 @@ class Inkling2LoopPacked:
     def ordered_logits(self, h: torch.Tensor) -> torch.Tensor:
         """Pre-softcap logits in bucket order (column o is token `order[o]`)."""
         x = h.reshape(-1, h.shape[-1])
-        if x.shape[0] == 1 and self.head_dense is not None:
+        if x.shape[0] == 1 and self.head_dense is not None and not (torch.is_grad_enabled() and x.requires_grad):
             x_rot = rht_in_stack(x[None].expand(len(self.lm_head.mats), -1, -1), self.head_signs)[:, 0]
             return self.head_dense(x_rot)[None]
-        return torch.cat([mat(rht_in(x, s)) for mat, s in zip(self.lm_head.mats, self.lm_head.signs)], dim=-1)
+        return torch.cat([mat.project(x, s) for mat, s in zip(self.lm_head.mats, self.lm_head.signs)], dim=-1)
 
     def logits(self, h: torch.Tensor) -> torch.Tensor:
         return self.lm_head.token_order(softcap(self.ordered_logits(h), self.cfg.final_logit_softcapping))
@@ -1441,3 +1527,561 @@ class Inkling2LoopPacked:
         if cache.uses_two_tier_kv:
             cache.seq_len += 1
         return h
+
+
+# ----------------------------------------------------------------------------- Cache-free LoRA training
+
+
+def _eager(fn, *args):
+    """Reuse the torch primitives without compiling a second set of kernels for training."""
+    return getattr(fn, "__wrapped__", fn)(*args)
+
+
+class _ExpertProduct(torch.autograd.Function):
+    """An active expert's frozen linear map. Neither direction saves a decoded matrix."""
+
+    @staticmethod
+    def forward(ctx, x, experts, side, eid):
+        ctx.experts, ctx.side, ctx.eid = experts, side, eid
+        w, rotated = experts.decode(side, eid)
+        ctx.signs_in = getattr(experts, side + "_signs") if rotated else None
+        ctx.signs_out = getattr(experts, side + "_signs_out") if rotated else None
+        y = F.linear(rht_in(x, ctx.signs_in) if rotated else x.float(), w)
+        return rht_out(y, ctx.signs_out) if ctx.signs_out is not None else y
+
+    @staticmethod
+    def backward(ctx, grad):
+        w, rotated = ctx.experts.decode(ctx.side, ctx.eid)
+        if ctx.signs_out is not None:
+            grad = rht_in(grad, ctx.signs_out)
+        dx = grad.float() @ w
+        return (rht_out(dx, ctx.signs_in) if rotated else dx), None, None, None
+
+
+class _TrainExperts(PackedExperts):
+    def __init__(self, arrays, luts, cfg, device, directory, split_layer):
+        self.cold = None
+        if split_layer is not None:
+            # The split index replaces the two expert maps. Only kept entries index resident slabs.
+            self.entries = split_layer["experts"]
+            for side in ("gu", "dn"):
+                arrays[side + "_map"] = np.array([(e[side]["fid"], e[side].get("loc", -1)) for e in self.entries])
+            if any(not e["kept"] for e in self.entries):
+                self.cold = np.memmap(directory / split_layer["cold_file"], mode="c", dtype=np.uint8)
+        # Some resident NVFP4 slabs are stored as uint32 words, unlike the byte-addressed cold file.
+        for side in ("gu", "dn"):
+            codes = side + "_nvfp4_codes"
+            if codes in arrays:
+                arrays[codes] = arrays[codes].view(np.uint8)
+        super().__init__(arrays, luts, None, cfg.hidden_size, cfg.intermediate_size, device)
+        self.cfg = cfg
+
+    def decode(self, side, e):
+        if self.cold is None or self.entries[e]["kept"]:
+            return super().decode(side, e)
+        from .formats import ID_TO_FMT, decode_nvfp4
+
+        entry = self.entries[e]
+        spec, offset = entry[side], entry["off"]
+        if side == "dn":
+            offset += entry["gu"]["codes"] + entry["gu"]["scales"]
+        rows, width = (2 * self.inter, self.hidden) if side == "gu" else (self.hidden, self.inter)
+        mid = offset + spec["codes"]
+        codes = self.cold[offset:mid]
+        scales = self.cold[mid:mid + spec["scales"]]
+        device = self.gu_signs.device
+        if spec["fid"] == NVFP4_FID:
+            return decode_nvfp4(_t(codes.reshape(rows, -1), device), _t(scales.reshape(rows, -1), device),
+                                self.gu_signs.new_tensor(spec["outer"])), False
+        fmt = ID_TO_FMT[spec["fid"]]
+        return decode_trellis(_t(codes.view("<u4").reshape(rows, -1), device), _t(scales.view("<f2"), device),
+                              self.luts[fmt], width, fmt), True
+
+    def forward(self, h, indices, weights):
+        # Group the token/expert pairs once. The routing weights stay on the tape.
+        ids, order = indices.flatten().sort()
+        active, counts = torch.unique_consecutive(ids, return_counts=True)
+        out = torch.zeros_like(h)
+        for e, pairs in zip(active.tolist(), order.split(counts.tolist())):
+            tokens = pairs // indices.shape[1]
+            gu = _ExpertProduct.apply(h[tokens], self, "gu", e)
+            act = softcapped_swiglu(gu, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap)
+            y = _ExpertProduct.apply(act, self, "dn", e)
+            out.index_add_(0, tokens, (y * weights.flatten()[pairs, None]).to(h.dtype))
+        return out
+
+
+class _TrainEmbedding(FastPackedLMHead):
+    """The input uses the same bucket layout as the head. Decode only the requested rows."""
+
+    def __init__(self, directory, luts, device, cfg, norm, split):
+        nn.Module.__init__(self)
+        self.norm, self.eps = norm.float(), cfg.rms_norm_eps
+        self.input_grads = False
+        self.split = split is not None
+        if self.split:
+            info = split["embed"]
+            path = directory / info["file"]
+            self.codes = np.memmap(path, mode="r", dtype=np.int8, shape=(info["rows"], info["dim"]))
+            self.scales = np.memmap(path, mode="r", dtype="<f2", offset=info["scales_offset"], shape=info["rows"])
+        else:
+            meta = json.loads((directory / "embed_meta.json").read_text())
+            with open_packed(packed_path(directory, "embed_packed")) as arrays:
+                self._load_buckets(meta, arrays, luts, device, cfg.hidden_size, None)
+
+    def forward(self, input_ids):
+        if self.split:
+            ids = input_ids.cpu().numpy()
+            x = _t(self.codes[ids], self.norm.device).float() * _t(self.scales[ids], self.norm.device)[..., None]
+        else:
+            indices = self.inv_order[input_ids.flatten()]
+            x = self.norm.new_empty(indices.numel(), self.norm.numel())
+            offset = 0
+            for mat, signs in zip(self.mats, self.signs):
+                pos, = torch.where((indices >= offset) & (indices < offset + mat.m))
+                rows = indices[pos] - offset
+                offset += mat.m
+                if not pos.numel():
+                    continue
+                codes = mat.codes.reshape(mat.m, -1)[rows]
+                scales = mat.scales[0, rows]
+                if mat.levels is not None:
+                    q = decode_lm(codes, scales, mat.levels, len(pos), mat.n, int(mat.fmt[2:]))
+                else:
+                    q = decode_trellis(codes, scales, mat.lut, mat.n, mat.fmt)
+                x[pos] = rht_out(q, signs)
+            x = x.view(*input_ids.shape, -1)
+        x = rms_norm(x, self.norm, self.eps)
+        return x.requires_grad_() if self.input_grads and torch.is_grad_enabled() else x
+
+
+def _training_head(directory, tables, device, cfg):
+    # The largest vocabulary bucket has 65,536 rows. Limit the backward decode to
+    # a query projection's worth of rows, sharing the original packed storage.
+    head = FastPackedLMHead(directory, tables, device, cfg.hidden_size)
+    rows = cfg.num_attention_heads * cfg.head_dim
+    mats, signs = [], []
+    for mat, sign in zip(head.mats, head.signs):
+        codes = mat.codes.reshape(mat.m, -1)
+        for start in range(0, mat.m, rows):
+            block = codes[start:start + rows]
+            packed = block.flatten() if mat.levels is not None else block[None]
+            mats.append(_Mat(mat.fmt, len(block), mat.n, packed, mat.scales[:, start:start + rows],
+                             mat.lut, mat.levels))
+            signs.append(sign)
+    head.mats, head.signs = mats, signs
+    return head
+
+
+_MSG_USER, _MSG_MODEL, _CONTENT_TEXT, _CONTENT_THINK, _END_MSG = 200000, 200001, 200004, 200008, 200010
+
+
+def _effort0_router(dual, ids):
+    if not dual:
+        return False
+    mode = os.getenv("LAMQ_SPLIT_ROUTER_MODE", "auto").strip().lower()
+    if mode in ("he", "high", "high_effort", "fast", "flash"):
+        return False
+    if mode in ("effort0", "effort_0", "none", "0", "instant"):
+        return True
+    if mode not in ("", "auto"):
+        raise ValueError(f"Unknown LAMQ_SPLIT_ROUTER_MODE={mode!r}")
+    marker = dual.get("effort0_marker_ids", [200002, _CONTENT_TEXT, 34182, 279, 154554, 150628, 25, 220, 15, _END_MSG])
+    end = ids.index(_MSG_USER) if _MSG_USER in ids else len(ids)
+    return bool(marker) and any(ids[i:i + len(marker)] == marker for i in range(end - len(marker) + 1))
+
+
+class _TrainL18(nn.Module):
+    """Prompt and token product-key lookups followed by the active low-rank tree leaves."""
+
+    def __init__(self, directory, cfg, device):
+        super().__init__()
+        self.layer_idx = cfg["layer_idx"]
+        self.special = set(cfg["special_ids"])
+        self.pkm, self.tree = cfg["pkm"], cfg["tree"]
+        self.flash = np.memmap(directory / cfg["flash_file"], mode="r", dtype=np.uint8)
+        ram = load_file(str(directory / cfg["ram_file"]), device=str(device))
+        self.ram = {k: t.float() if t.is_floating_point() else t.long() for k, t in ram.items()}
+        for key in ("pkm.k1", "pkm.k2"):
+            self.ram[key] = rms_norm(self.ram[key], None, 1e-6)
+
+    def _rows(self, spec, ids, width):
+        # Views over the file. Only the indexed rows cross to the training device.
+        off, size = spec["offset"], spec["packed_bytes"]
+        codes = self.flash[off:off + size].reshape(-1, width // 2)
+        scales = self.flash[off + size:off + size + spec["scale_bytes"]].view("<f2")
+        index = ids.cpu().numpy()
+        c = _t(codes[index], ids.device)
+        s = _t(scales[index], ids.device).float()[..., None]
+        q = torch.stack((c & 15, c >> 4), -1).flatten(-2).float() - 8
+        return torch.where(s > 0, q * s, 0.)
+
+    def _lookup(self, h, suffix):
+        p, w = self.pkm, self.ram
+        k = min(p["top_k"], p["sub_k"])
+        q = F.linear(rms_norm(h, None, 1e-6), w["pkm.w_q" + suffix])
+        q = rms_norm(q.reshape(len(h), p["n_heads"], 2, p["key_dim"]), None, 1e-6)
+        (a, ia), (b, ib) = [torch.einsum("thd,hkd->thk", part, w[key]).topk(k)
+                            for part, key in zip(q.unbind(2), ("pkm.k1", "pkm.k2"))]
+        scores, pairs = (a.unsqueeze(-1) + b.unsqueeze(-2)).flatten(-2).topk(k)
+        ids = ia.gather(-1, pairs // k) * p["sub_k"] + ib.gather(-1, pairs % k)
+        probs = torch.softmax(scores * (4 / math.sqrt(p["key_dim"])), -1)
+        values = self._rows(p, ids, p["emb_dim"])
+        return (values * probs[..., None]).sum(-2).mean(1)
+
+    @staticmethod
+    def _gate(x, margin):
+        return (x.tanh() - margin).clamp_min(0) / max(1e-4, 1 - margin)
+
+    def _delta(self, h, e, prompt=False):
+        w = self.ram
+        suffix, prefix = ("_prompt", "pkm.prompt_") if prompt else ("", "pkm.")
+        q = h @ w["pkm.w_gate_prompt" if prompt else "pkm.w_gate_tok"].T
+        score = (rms_norm(q, None, 1e-6) * rms_norm(e, None, 1e-6)).sum(-1, keepdim=True) / math.sqrt(e.shape[-1])
+        bias = w["pkm.prompt_gate_bias" if prompt else "pkm.tok_gate_bias"]
+        alpha = self._gate(score + bias, self.pkm["silence_margin"])
+        gamma = w[prefix + "film_scale"] * torch.tanh(e @ w["pkm.w_gamma" + suffix].T)
+        return alpha * w[prefix + "out_scale"] * (e @ w["pkm.w_v" + suffix].T + gamma * h)
+
+    def _trees(self, h):
+        w, rank = self.ram, self.tree["rank"]
+        norm = rms_norm(h, None, 1e-6)
+        gate = self._gate(norm @ w["tree.w_gate_w"].T + w["tree.w_gate_b"], self.tree["silence_margin"])
+        active, = torch.where(gate[:, 0] > 0)
+        if not len(active):
+            return h
+        z = h[active].detach() @ w["tree.route_proj"]
+        x = norm[active]
+        delta = torch.zeros_like(x)
+        for i, spec in enumerate(self.tree["trees"]):
+            prefix = f"tree.{i}."
+            node = torch.zeros_like(active)
+            for _ in range(spec["max_depth"]):
+                right = (z * w[prefix + "node_w"][node]).sum(-1) > w[prefix + "node_b"][node]
+                nxt = torch.where(right, w[prefix + "right_child"][node], w[prefix + "left_child"][node])
+                node = torch.where(w[prefix + "is_internal"][node].bool(), nxt, node)
+            leaf = w[prefix + "node_to_leaf"][node]
+            rows = torch.arange(2 * rank + 1, device=x.device)
+            a, b, bias = self._rows(spec, leaf[:, None] * len(rows) + rows, x.shape[-1]).split((rank, rank, 1), 1)
+            update = b.transpose(1, 2) @ (a @ x[..., None])
+            scale = w["tree.tree_scales"][i] * w[prefix + "eb_shrink"][leaf, None]
+            delta = delta + scale * (update.squeeze(-1) + bias[:, 0])
+        return h.index_add(0, active, gate[active] * delta)
+
+    def forward(self, h, ids):
+        # Keep a separate causal prompt anchor for each user turn, including in packed conversations.
+        tokens, thinking, anchors, generation, turns = [], [], [], [], []
+        prompt, generating, think = [], False, False
+        for j, tid in enumerate(ids):
+            if tid == _MSG_USER:
+                prompt, generating, think = [], False, False
+            elif tid == _MSG_MODEL and not generating:
+                generating = True
+                if prompt:
+                    anchors.append(h[prompt].float().mean(0))
+            elif generating and tid in (_CONTENT_THINK, _CONTENT_TEXT, _END_MSG):
+                think = tid == _CONTENT_THINK
+            if tid in self.special:
+                continue
+            if not generating:
+                prompt.append(j)
+            elif prompt:
+                generation.append(len(tokens))
+                turns.append(len(anchors) - 1)
+            tokens.append(j)
+            thinking.append(think)
+        if not tokens:
+            return h
+        with torch.autocast(device_type=h.device.type, enabled=False):
+            idx = torch.tensor(tokens, device=h.device)
+            x = h[idx].float()
+            scale = self.ram["pkm.think_scale"].clamp(0, 2)
+            delta = self._delta(x, self._lookup(x, "")) * torch.where(x.new_tensor(thinking).bool()[:, None], scale, 1.)
+            if generation:
+                gen = torch.tensor(generation, device=h.device)
+                e = self._lookup(torch.stack(anchors), "_prompt")
+                delta = delta.index_add(0, gen, self._delta(x[gen], e[turns], prompt=True))
+            return h.index_copy(0, idx, self._trees(x + delta).to(h.dtype))
+
+
+class _TrainInklingLayer(nn.Module):
+    def __init__(self, i, cfg, directory, luts, steering, device, dtype, split):
+        super().__init__()
+        self.cfg = cfg
+        self.sliding = i in cfg.local_layer_ids
+        self.boundary = i % cfg.n_layers_per_attn_res_block == 0
+        prefix = f"model.layers.{i}."
+        self.w = {k[len(prefix):]: v.to(dtype if k.endswith(".down_proj.weight") else torch.float32)
+                  for k, v in steering.items() if k.startswith(prefix)}
+        stem = f"layer_{i:02d}"
+        meta = json.loads((directory / f"{stem}_meta.json").read_text())
+        arrays = load_arrays(directory, stem + "_packed")
+        luts = luts | layer_lut_overrides(directory, stem, arrays)
+        tables = {k: _t(v, device) for k, v in luts.items()}
+        self.self_attn = nn.Module()
+        for name in _ATTENTION_PROJECTIONS.values():
+            _, parent, leaf = name.split(".")
+            if not hasattr(self.self_attn, parent):
+                self.self_attn.add_module(parent, nn.Module())
+            linear = FastPackedLinear(meta["linears"][name], arrays, tables, device).to(dtype=dtype)
+            setattr(getattr(self.self_attn, parent), leaf, linear)
+        self.mlp = nn.Module()
+        self.mlp.experts = _TrainExperts(arrays, luts, cfg, device, directory, split and split["layers"][i])
+
+    def _message(self, name, h, msg):
+        prefix = name + "_message_gate."
+        return _eager(message_gate, h, msg, *(self.w[prefix + k + ".weight"]
+                      for k in ("down_proj", "forget_gate_proj", "message_gate_proj")))
+
+    def _conv(self, name, x, dyn_in=None):
+        prev = x.new_zeros(3, x.shape[-1])
+        if dyn_in is None or self.sliding:
+            return _eager(conv4, prev, x, self.w[name + ".conv1d.weight"][:, 0].T)[0]
+        static = self.w[name + ".static_weight"].T.reshape(self.cfg.num_key_value_heads, self.cfg.head_dim, 4)
+        return _eager(dyn_conv4, prev, x, dyn_in, static, self.w[name + ".weight_proj.weight"])[0]
+
+    def _attention(self, q_in, k_in, v_in, pos):
+        cfg, a, w = self.cfg, self.self_attn, self.w
+        scale = (cfg.log_scaling_alpha, cfg.log_scaling_n_floor, not self.sliding)
+        q = _eager(q_post, a.q_proj.linear(q_in), w["self_attn.q_proj.norm.scale"], pos,
+                   cfg.qk_l2_clip_threshold, *scale)
+        k = self._conv("self_attn.k_proj.sconv", a.k_proj.linear(k_in), k_in)
+        v = self._conv("self_attn.v_proj.sconv", a.v_proj.linear(v_in), v_in)
+        shape = (len(pos), cfg.num_key_value_heads, cfg.head_dim)
+        k = l2_clip(k.view(shape), cfg.qk_l2_clip_threshold)
+        v = rms_norm(v.view(shape), None, cfg.rms_norm_eps)
+        rel, sinks = _eager(rel_post, a.relative_position_bias.linear(q_in),
+                            w["self_attn.relative_position_bias.norm.scale"],
+                            w["self_attn.relative_position_bias.proj"][:, :len(pos)], q_in,
+                            w["self_attn.sink_proj.weight"], pos, cfg.rel_l2_clip_threshold, *scale)
+        dist = pos[:, None] - pos
+        bias = rel.gather(-1, dist.clamp(0, rel.shape[-1] - 1)[:, None].expand(-1, q.shape[1], -1))
+        bias = bias.masked_fill(dist[:, None] >= cfg.rel_extent, 0.)
+        invalid = dist < 0
+        if self.sliding:
+            invalid = invalid | (dist >= cfg.sliding_window_size)
+        # Appending a zero key and value makes the extra logit a sink in the same softmax.
+        bias = torch.cat((bias.masked_fill(invalid[:, None], -torch.inf), sinks[..., None]), -1)
+        attn = F.scaled_dot_product_attention(
+            q.transpose(0, 1), F.pad(k.transpose(0, 1), (0, 0, 0, 1)), F.pad(v.transpose(0, 1), (0, 0, 0, 1)),
+            attn_mask=bias.transpose(0, 1), enable_gqa=True,
+        )
+        gated = _eager(gate_mul, attn.transpose(0, 1), a.o_proj.gate_proj(q_in))
+        return self._conv("post_attention_convolution", a.o_proj.linear(gated))
+
+    def forward(self, h, blocks, pos, messages, effort0=False):
+        cfg, w = self.cfg, self.w
+        query = w.get("attention_input.query")
+        reads = h[None] if query is None else _eager(block_attn_res, query.view(-1, cfg.hidden_size), blocks, h)
+        inputs = []
+        for j, name in enumerate("qkv"):
+            x = reads[0 if len(reads) == 1 else j]
+            if messages is not None:
+                x = self._message(name, x, messages[j])
+            norm = "input_layernorm.weight" if self.sliding else f"{name}_input_layernorm.weight"
+            inputs.append(rms_norm(x, w[norm], cfg.rms_norm_eps))
+        a = self._attention(*inputs, pos)
+        residual = a if self.boundary else h + a
+        local = blocks + [h] if self.boundary else blocks
+        x = _eager(block_attn_res, w["mlp_input.query"].view(1, -1), local, residual)[0]
+        if messages is not None:
+            x = self._message("mlp", x, messages[3])
+        x = rms_norm(x, w["post_attention_layernorm.weight"], cfg.rms_norm_eps)
+        gate = "effort0" if effort0 else "mlp.gate"
+        ids, weights = _eager(route_top8, x, w[gate + ".weight"], w[gate + ".e_score_correction_bias"],
+                              cfg.num_experts_per_tok, cfg.route_scale)
+        return residual + self._conv("post_mlp_convolution", self.mlp.experts(x, ids, weights))
+
+
+class _TrainInkling(_NativeTrainingModel):
+    def __init__(self, directory, device, dtype):
+        from transformers import PretrainedConfig
+
+        class InklingTextConfig(PretrainedConfig):
+            # PEFT reopens the original config to check the vocabulary when saving.
+            base_config_key = "text_config"
+            model_type = "inkling2_loop_text"
+
+        super().__init__()
+        cfg = self.cfg = Inkling2Config.from_json(directory / "config.json")
+        self.config = InklingTextConfig(**vars(cfg), tie_word_embeddings=False, use_cache=False)
+        self.name_or_path = str(directory)
+        self._init_trainer()
+        self.gradient_checkpointing = False
+        split_path = directory / "split.json"
+        split = json.loads(split_path.read_text()) if split_path.is_file() else None
+        self.dual = split and split.get("dual_routers")
+        memory = split and split.get("l18")
+        self.l18_memory = _TrainL18(directory, memory, device) if memory else None
+        st = load_file(str(directory / "steering.safetensors"), device=str(device))
+        luts = load_arrays(directory, "luts")
+        tables = {k: _t(v, device) for k, v in luts.items()}
+        self.model = nn.Module()
+        self.model.embed_tokens = _TrainEmbedding(directory, tables, device, cfg,
+                                                  st["model.embed_tokens.embed_norm.weight"], split)
+        self.model.layers = nn.ModuleList(
+            _TrainInklingLayer(i, cfg, directory, luts, st, device, dtype, split)
+            for i in range(cfg.num_hidden_layers)
+        )
+        if split:
+            self._load_routers(directory, split)
+        self.message_query = st["model.message_input.query"].float()
+        self.final_query = st["model.final_input.query"].float().view(1, -1)
+        # PEFT infers the single-device placement from the first parameter before attaching adapters.
+        self.final_norm = nn.Parameter(st["model.norm.weight"].float(), requires_grad=False)
+        self.lm_head = _training_head(directory, tables, device, cfg)
+
+    def _load_routers(self, directory, split):
+        from safetensors import safe_open
+
+        if self.dual:
+            # Keep the small router pairs immutable. Different rows of one checkpointed
+            # batch can use different modes, even when backward revisits them in reverse.
+            files = {"mlp.gate": self.dual.get("he_file", "steering.safetensors"),
+                     "effort0": self.dual["effort0_file"]}
+            for gate, file in files.items():
+                if gate == "mlp.gate" and file == "steering.safetensors":
+                    continue
+                with safe_open(directory / file, framework="pt") as f:
+                    for i, layer in enumerate(self.model.layers):
+                        for name in ("weight", "e_score_correction_bias"):
+                            t = f.get_tensor(f"model.layers.{i}.mlp.gate.{name}")
+                            layer.w[f"{gate}.{name}"] = t.to(layer.w["mlp.gate.weight"])
+        bonus = float(os.getenv("LAMQ_SPLIT_ROUTER_BIAS") or 0)
+        if bonus:
+            for layer, spec in zip(self.model.layers, split["layers"]):
+                name = "mlp.gate.e_score_correction_bias"
+                bias = layer.w[name]
+                layer.w[name] = bias + bonus * bias.new_tensor([e["kept"] for e in spec["experts"]])
+
+    @property
+    def device(self):
+        return self.final_norm.device
+
+    def _apply(self, fn, recurse=True):
+        # The inference and reference modules also keep tensors in plain Python
+        # containers. Follow device moves without casting their storage formats.
+        old_device = self.device
+        super()._apply(fn, recurse=recurse)
+        if self.device != old_device:
+            from torch.utils._pytree import tree_map_only
+
+            def move(obj, *names):
+                for name in names:
+                    value = tree_map_only(torch.Tensor, lambda t: t.to(self.device), getattr(obj, name))
+                    setattr(obj, name, value)
+
+            move(self, "message_query", "final_query")
+            if self.l18_memory is not None:
+                move(self.l18_memory, "ram")
+            move(self.model.embed_tokens, "norm")
+            for table in (self.model.embed_tokens, self.lm_head):
+                if hasattr(table, "mats"):
+                    move(table, "signs", "order", "inv_order")
+                    for mat in table.mats:
+                        mat.to(self.device)
+            for layer in self.model.layers:
+                move(layer, "w")
+                move(layer.mlp.experts, "slabs", "luts", "gu_signs", "dn_signs", "gu_signs_out", "dn_signs_out")
+        return self
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def _vocab_blocks(self):
+        start = 0
+        for mat, signs in zip(self.lm_head.mats, self.lm_head.signs):
+            rows = self.lm_head.order[start:start + mat.m]
+            lut = mat.levels if mat.levels is not None else mat.lut
+            yield rows, mat.fmt, mat.codes, mat.scales[0], lut, signs
+            start += mat.m
+
+    def enable_input_require_grads(self):
+        self.model.embed_tokens.input_grads = True
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs):
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self):
+        self.gradient_checkpointing = False
+
+    def prepare_inputs_for_generation(self, input_ids, **kwargs):
+        return {"input_ids": input_ids, "attention_mask": kwargs.get("attention_mask")}
+
+    def _hidden(self, h, input_ids):
+        from torch.utils.checkpoint import checkpoint
+
+        cfg = self.cfg
+        pos = torch.arange(len(h), device=h.device)
+        ids = []
+        if self.dual or self.l18_memory is not None:
+            if input_ids is None:
+                raise ValueError("Split router and layer 18 memory selection require input_ids")
+            ids = input_ids.tolist()
+        effort0 = _effort0_router(self.dual, ids)
+        memory = None if effort0 and self.dual.get("bypass_l18_on_effort0", True) else self.l18_memory
+        recompute = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+
+        def visit(i, h, blocks, messages=None):
+            layer = self.model.layers[i]
+            if recompute:
+                y = checkpoint(layer, h, blocks, pos, messages, effort0, use_reentrant=False)
+            else:
+                y = layer(h, blocks, pos, messages, effort0)
+            if memory is not None and i == memory.layer_idx:
+                y = checkpoint(memory, y, ids, use_reentrant=False) if recompute else memory(y, ids)
+            return y, blocks + [h] if layer.boundary else blocks
+
+        blocks = []
+        for i in range(cfg.loop_start):
+            h, blocks = visit(i, h, blocks)
+        pre_h, pre_blocks = h, blocks
+        for p in range(cfg.loop_passes):
+            # Each pass restarts at the pre-loop residual and reads messages from the prior pass.
+            prev_h, prev_blocks = h, blocks[len(pre_blocks) + 1:]
+            h, blocks = pre_h, pre_blocks
+            for j, i in enumerate(range(cfg.loop_start, cfg.loop_end)):
+                msgs = _eager(block_attn_res, self.message_query[j], prev_blocks, prev_h) if p else None
+                h, blocks = visit(i, h, blocks, msgs)
+        for i in range(cfg.loop_end, cfg.num_hidden_layers):
+            h, blocks = visit(i, h, blocks)
+        h = _eager(block_attn_res, self.final_query, blocks, h)[0]
+        return rms_norm(h, self.final_norm, cfg.rms_norm_eps)
+
+    def base_model(self, input_ids=None, attention_mask=None, inputs_embeds=None, **kwargs):
+        from transformers.modeling_outputs import BaseModelOutputWithPast
+
+        x = self.model.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        if attention_mask is None:
+            h = torch.stack([self._hidden(row, input_ids[i] if input_ids is not None else None)
+                             for i, row in enumerate(x)])
+        else:
+            # Padding must not enter the causal convolutions, including on the left.
+            mask = attention_mask.bool()
+            h = torch.zeros_like(x)
+            for i, valid in enumerate(mask):
+                rows = x[i, valid]
+                if len(rows):
+                    h[i, valid] = self._hidden(rows, input_ids[i, valid] if input_ids is not None else None)
+        return BaseModelOutputWithPast(last_hidden_state=h)
+
+    def forward(self, input_ids=None, labels=None, attention_mask=None, inputs_embeds=None, return_dict=True, **kw):
+        from transformers.modeling_outputs import CausalLMOutputWithPast
+
+        h = self.base_model(input_ids, attention_mask, inputs_embeds).last_hidden_state
+        logits = softcap(self.lm_head(h), self.cfg.final_logit_softcapping)
+        loss = None
+        if labels is not None:
+            targets = labels[..., 1:]
+            if attention_mask is not None:
+                mask = attention_mask.bool()
+                targets = targets.masked_fill(~(mask[..., :-1] & mask[..., 1:]), -100)
+            loss = F.cross_entropy(logits[..., :-1, :].float().flatten(0, 1), targets.flatten())
+        if return_dict is False:
+            return (logits,) if loss is None else (loss, logits)
+        return CausalLMOutputWithPast(loss=loss, logits=logits)
+
+
+def load_inkling_trainable(path, device="cuda", dtype=torch.bfloat16) -> nn.Module:
+    """Load a frozen packed Inkling2Loop base with replaceable Hugging Face attention projections."""
+    return _TrainInkling(Path(path), torch.device(device), dtype).requires_grad_(False)

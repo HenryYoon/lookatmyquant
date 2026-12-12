@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from .metal import (
@@ -55,6 +56,76 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _load_manifest(path: Path, verify: bool) -> dict[str, Any]:
+    file = path / "manifest.json"
+    if not file.exists():
+        file = path / "meta.json"
+        if not file.exists():
+            raise FileNotFoundError(f"no manifest.json found in {path}")
+    manifest = json.loads(file.read_text())
+    if verify and isinstance(manifest.get("sha256"), dict):
+        for name, expected in manifest["sha256"].items():
+            if (path / name).exists():
+                got = _sha256_file(path / name)
+                if got != expected:
+                    raise ValueError(f"SHA-256 mismatch for {name}: expected {expected}, got {got}")
+    return manifest
+
+
+def _load_embedding(path: Path) -> mx.array:
+    if not path.exists():
+        raise FileNotFoundError(f"missing {path.name} in {path.parent}")
+    arrays = mx.load(str(path))
+    key = "embed_tokens" if "embed_tokens" in arrays else next(iter(arrays))
+    return arrays[key].astype(mx.bfloat16)
+
+
+def _projection_groups(is_fa: bool):
+    """Packed key, input rotation, and projections in packed row order."""
+    if is_fa:
+        yield "W_qkv", "attn_in", (
+            ("self_attn.q_proj", 8192), ("self_attn.k_proj", 1024), ("self_attn.v_proj", 1024),
+        )
+        yield "W_o", "attn_out", (("self_attn.o_proj", 2560),)
+    else:
+        yield "W_qkvzba", "attn_in", (
+            ("linear_attn.in_proj_qkv", 8192), ("linear_attn.in_proj_z", 4096),
+            ("linear_attn.in_proj_b", 32), ("linear_attn.in_proj_a", 32),
+        )
+        yield "W_out", "attn_out", (("linear_attn.out_proj", 2560),)
+    yield "W_gate_up", "mlp_in", (("mlp.gate_proj", 9216), ("mlp.up_proj", 9216))
+    yield "W_down", "mlp_down", (("mlp.down_proj", 2560),)
+
+
+def block128_rht_mx(x: mx.array, signs: mx.array) -> mx.array:
+    """Apply the same signed, orthonormal 128-wide transform as the Metal kernels."""
+    return mx.hadamard_transform((x * signs).reshape(-1, 128)).reshape(x.shape)
+
+
+class Turbo4LinearMLX(nn.Module):
+    """Frozen 4-bit projection with native MLX gradients through its input."""
+
+    def __init__(self, packed, rht_signs: mx.array):
+        super().__init__()
+        self.weight, self.scales, self.biases = packed
+        self.rht_signs = rht_signs
+        self.out_features, self.in_features = self.weight.shape[0], self.weight.shape[1] * 8
+        self.freeze()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        h = block128_rht_mx(x, self.rht_signs)
+        if x.dtype != mx.float32:
+            h = h.astype(mx.float16)
+        return mx.quantized_matmul(
+            h, self.weight, self.scales, self.biases, transpose=True, group_size=128, bits=4,
+        ).astype(x.dtype)
+
+    def to_lora(self, r: int = 8, scale: float = 20.0, dropout: float = 0.0):
+        from ..lora import LAMQLoRALinear
+
+        return LAMQLoRALinear(self, r=r, scale=scale, dropout=dropout)
 
 
 class _SafetensorsReader:
@@ -230,13 +301,8 @@ class Turbo4MLXEngine:
         use_hw_i4: bool | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
-        manifest_path = self.model_dir / "manifest.json"
-        if manifest_path.exists():
-            self.manifest = json.loads(manifest_path.read_text())
-        elif (self.model_dir / "meta.json").exists():
-            self.manifest = json.loads((self.model_dir / "meta.json").read_text())
-        else:
-            raise FileNotFoundError(f"no manifest.json found in {self.model_dir}")
+        self.manifest = _load_manifest(self.model_dir, verify)
+        self._adapters = {}
 
         self.weights_file = str(self.manifest.get("weights_file", "weights.safetensors"))
         self.embed_file = str(self.manifest.get("embed_file", "embed_tokens.safetensors"))
@@ -246,22 +312,7 @@ class Turbo4MLXEngine:
         self.use_hw_i4 = has_metal4_mpp() if use_hw_i4 is None else bool(use_hw_i4)
         self.backend_name = "metal4-hw-int4" if self.use_hw_i4 else "mlx-qmv"
 
-        if verify and isinstance(self.manifest.get("sha256"), dict):
-            for rel_name, expected in self.manifest["sha256"].items():
-                fpath = self.model_dir / rel_name
-                if fpath.exists():
-                    got = _sha256_file(fpath)
-                    if got != expected:
-                        raise ValueError(
-                            f"SHA-256 mismatch for {rel_name}: expected {expected}, got {got}"
-                        )
-
-        embed_path = self.model_dir / self.embed_file
-        if not embed_path.exists():
-            raise FileNotFoundError(f"missing {self.embed_file} in {self.model_dir}")
-        emb_dict = mx.load(str(embed_path))
-        emb_key = "embed_tokens" if "embed_tokens" in emb_dict else next(iter(emb_dict))
-        self.embed_w = emb_dict[emb_key].astype(mx.bfloat16)
+        self.embed_w = _load_embedding(self.model_dir / self.embed_file)
         mx.eval(self.embed_w)
 
         self._lm_head_qmv: Any = None
@@ -466,22 +517,79 @@ class Turbo4MLXEngine:
             return tile_pack_hw_i4(q_np, s_np, N_tile=32)
         return pack_mlx_qmv(q_np, s_np)
 
-    def _mm_target(self, h: mx.array, w: Any, *, splits: int, T_tile: int) -> mx.array:
+    def attach_adapter(self, loaded_adapters) -> dict[str, Any]:
+        """Replace all adapters after matching and rotating their inputs once."""
+        from ..lora import _match_adapters
+
+        targets, shapes = {}, {}
+        for rec in self.layers:
+            for key, rotation, projections in _projection_groups(rec["is_fa"]):
+                signs = rec[f"rht_{rotation}"]
+                lo = 0
+                for proj, rows in projections:
+                    name = f"layers.{rec['idx']}.{proj}"
+                    shapes[name] = (rows, signs.size)
+                    targets[name] = (rec["idx"], key, lo, lo + rows, signs)
+                    lo += rows
+
+        grouped, stats = _match_adapters(loaded_adapters, shapes)
+        adapters = {}
+        for name, weights in grouped.items():
+            idx, key, lo, hi, signs = targets[name]
+            for a, b, scale in weights:
+                if not scale or not np.any(b) or not np.any(a):
+                    continue
+                a_rot = block128_rht_mx(mx.array(a, dtype=mx.float32), signs)
+                b_scaled = mx.array(b, dtype=mx.float32) * scale
+                adapters.setdefault((idx, key), []).append((lo, hi, a_rot, b_scaled))
+        mx.eval(adapters)
+        self._adapters = adapters
+        return stats
+
+    def clear_adapters(self) -> None:
+        self._adapters = {}
+
+    def _target_qmv(self, h: mx.array, w) -> mx.array:
+        def project(x):
+            return mx.quantized_matmul(x, *w, transpose=True, group_size=128, bits=4)
+
+        # MLX chooses different reductions for decode, prefill and larger trees.
+        # With adapters, use the prefill tile for all three, including the head.
+        if self._adapters:
+            if h.shape[0] == 1:
+                return project(mx.broadcast_to(h, (16, h.shape[1])))[:1]
+            if h.shape[0] > 16:
+                return mx.concatenate([project(h[:16]), project(h[16:])])
+        return project(h)
+
+    def _mm_target(self, h: mx.array, rec: dict, key: str, *, splits: int, T_tile: int) -> mx.array:
+        w = rec[key]
         if self.use_hw_i4:
-            return m5_hw_i4_mm(h, w, N_tile=32, sg=1, splits=splits, T_tile=T_tile)
-        return mx.quantized_matmul(h, *w, transpose=True, group_size=128, bits=4)
+            y = m5_hw_i4_mm(h, w, N_tile=32, sg=1, splits=splits, T_tile=T_tile)
+        else:
+            y = self._target_qmv(h, w)
+        if self._adapters:
+            for lo, hi, a, b in self._adapters.get((rec["idx"], key), ()):
+                # Batched column vectors keep MLX's reduction identical for 1, 16 and 32 tokens.
+                delta = (b @ (a @ h[..., None]))[..., 0]
+                # Metal reduces split outputs downstream. Add to just one partial sum.
+                if y.ndim == 3:
+                    y[0, :, lo:hi] += delta
+                else:
+                    y[:, lo:hi] += delta
+        return y
 
     def _lm_argmax(self, h: mx.array, *, T_tile: int = 16) -> mx.array:
         if self.use_hw_i4:
             return m5_hw_i4_lm_argmax(h, self.lm_head_pack, N_tile=128, sg=2, T_tile=T_tile)
-        lg = mx.quantized_matmul(h, *self._lm_head_qmv, transpose=True, group_size=128, bits=4)
+        lg = self._target_qmv(h, self._lm_head_qmv)
         return mx.argmax(lg, axis=-1).astype(mx.int32)
 
     def _lm_logits_1d(self, h_1: mx.array) -> mx.array:
         if self._lm_head_qmv is None:
             with _SafetensorsReader(self.model_dir / self.weights_file) as f:
                 self._lm_head_qmv = pack_mlx_qmv(f.get_numpy("lm_head.q"), f.get_numpy("lm_head.s"))
-        return mx.quantized_matmul(h_1, *self._lm_head_qmv, transpose=True, group_size=128, bits=4)[0]
+        return self._target_qmv(h_1, self._lm_head_qmv)[0]
 
     def _ensure_seq(self, needed: int) -> None:
         if needed <= self.max_seq:
@@ -574,7 +682,7 @@ class Turbo4MLXEngine:
         for li, rec in enumerate(self.layers):
             if rec["is_fa"]:
                 slot = rec["fa_slot"]
-                qkv = self._mm_target(h, rec["W_qkv"], splits=1, T_tile=16)
+                qkv = self._mm_target(h, rec, "W_qkv", splits=1, T_tile=16)
                 kn, vn = m5_fullattn_kv_prep(qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab, bp, self.t1_depth)
                 Kc = mx.concatenate([self.K_list[slot], kn], axis=1)
                 Vc = mx.concatenate([self.V_list[slot], vn], axis=1)
@@ -583,21 +691,21 @@ class Turbo4MLXEngine:
                     qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab, Kc, Vc,
                     self.t1_depth, rec["rht_attn_out"], base_pos=bp, tree_mode=0,
                 )
-                delta = self._mm_target(core, rec["W_o"], splits=sp8, T_tile=16)
+                delta = self._mm_target(core, rec, "W_o", splits=sp8, T_tile=16)
             else:
                 slot = rec["dn_slot"]
-                qkvzba = self._mm_target(h, rec["W_qkvzba"], splits=1, T_tile=16)
+                qkvzba = self._mm_target(h, rec, "W_qkvzba", splits=1, T_tile=16)
                 core, S_new, conv_new = m5_deltanet_t1_rht128(
                     qkvzba, rec["conv1d_w"], self.conv_list[slot], self.S_list[slot],
                     rec["A_exp_neg"], rec["dt_bias"], rec["dn_norm_w"], rec["rht_attn_out"], rec["dn_norm_eps"],
                 )
                 self.S_list[slot], self.conv_list[slot] = S_new, conv_new
-                delta = self._mm_target(core, rec["W_out"], splits=sp8, T_tile=16)
+                delta = self._mm_target(core, rec, "W_out", splits=sp8, T_tile=16)
 
             x, h = m5_add_rmsnorm_rht128_split(x, delta, rec["post_norm_w"], rec["rht_mlp_in"], splits=sp8)
-            gu = self._mm_target(h, rec["W_gate_up"], splits=1, T_tile=16)
+            gu = self._mm_target(h, rec, "W_gate_up", splits=1, T_tile=16)
             act = m5_silu_mul_rht128_split(gu, rec["rht_mlp_down"], splits=1)
-            delta = self._mm_target(act, rec["W_down"], splits=sp6, T_tile=16)
+            delta = self._mm_target(act, rec, "W_down", splits=sp6, T_tile=16)
             if li + 1 < 32:
                 x, h = m5_add_rmsnorm_rht128_split(x, delta, self.layers[li + 1]["in_norm_w"], self.layers[li + 1]["rht_attn_in"], splits=sp6)
             else:
@@ -632,7 +740,7 @@ class Turbo4MLXEngine:
         for li, rec in enumerate(self.layers):
             if rec["is_fa"]:
                 slot = rec["fa_slot"]
-                qkv = self._mm_target(h, rec["W_qkv"], splits=1, T_tile=T_tile)
+                qkv = self._mm_target(h, rec, "W_qkv", splits=1, T_tile=T_tile)
                 kt, vt = m5_fullattn_kv_prep(qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab, bp, tr["node_depth"])
                 fa_tmps[slot] = (kt, vt)
                 kc = self.K_list[slot] if bp > 0 else self.dummy_kv
@@ -642,22 +750,22 @@ class Turbo4MLXEngine:
                     kc, vc, tr["node_depth"], rec["rht_attn_out"],
                     base_pos=bp, tree_mode=1, k_tmp=kt, v_tmp=vt, anc_mask=tr["anc_mask"],
                 )
-                delta = self._mm_target(core, rec["W_o"], splits=sp8, T_tile=T_tile)
+                delta = self._mm_target(core, rec, "W_o", splits=sp8, T_tile=T_tile)
             else:
                 slot = rec["dn_slot"]
-                qkvzba = self._mm_target(h, rec["W_qkvzba"], splits=1, T_tile=T_tile)
+                qkvzba = self._mm_target(h, rec, "W_qkvzba", splits=1, T_tile=T_tile)
                 core, ck, cv, cgb, qraw = m5_deltanet_tree_rht128(
                     qkvzba, rec["conv1d_w"], self.conv_list[slot], self.S_list[slot],
                     rec["A_exp_neg"], rec["dt_bias"], rec["dn_norm_w"], rec["rht_attn_out"],
                     tr["path_nodes"], tr["path_wr"], tr["node_anc3"], rec["dn_norm_eps"],
                 )
                 dn_caches[slot] = (qraw, ck, cv, cgb)
-                delta = self._mm_target(core, rec["W_out"], splits=sp8, T_tile=T_tile)
+                delta = self._mm_target(core, rec, "W_out", splits=sp8, T_tile=T_tile)
 
             x, h = m5_add_rmsnorm_rht128_split(x, delta, rec["post_norm_w"], rec["rht_mlp_in"], splits=sp8)
-            gu = self._mm_target(h, rec["W_gate_up"], splits=1, T_tile=T_tile)
+            gu = self._mm_target(h, rec, "W_gate_up", splits=1, T_tile=T_tile)
             act = m5_silu_mul_rht128_split(gu, rec["rht_mlp_down"], splits=1)
-            delta = self._mm_target(act, rec["W_down"], splits=sp6, T_tile=T_tile)
+            delta = self._mm_target(act, rec, "W_down", splits=sp6, T_tile=T_tile)
             if li + 1 < 32:
                 x, h = m5_add_rmsnorm_rht128_split(x, delta, self.layers[li + 1]["in_norm_w"], self.layers[li + 1]["rht_attn_in"], splits=sp6)
                 if li == 10:
@@ -928,7 +1036,7 @@ class Turbo4MLXEngine:
         for li, rec in enumerate(self.layers):
             if rec["is_fa"]:
                 slot = rec["fa_slot"]
-                qkv = self._mm_target(h, rec["W_qkv"], splits=1, T_tile=16)
+                qkv = self._mm_target(h, rec, "W_qkv", splits=1, T_tile=16)
                 kt, vt = m5_fullattn_kv_prep(qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab, bp, tr["node_depth"])
                 fa_tmps[slot] = (kt, vt)
                 kc = self.K_list[slot] if bp > 0 else self.dummy_kv
@@ -938,22 +1046,22 @@ class Turbo4MLXEngine:
                     kc, vc, tr["node_depth"], rec["rht_attn_out"],
                     base_pos=bp, tree_mode=1, k_tmp=kt, v_tmp=vt, anc_mask=tr["anc_mask"],
                 )
-                delta = self._mm_target(core, rec["W_o"], splits=sp8, T_tile=16)
+                delta = self._mm_target(core, rec, "W_o", splits=sp8, T_tile=16)
             else:
                 slot = rec["dn_slot"]
-                qkvzba = self._mm_target(h, rec["W_qkvzba"], splits=1, T_tile=16)
+                qkvzba = self._mm_target(h, rec, "W_qkvzba", splits=1, T_tile=16)
                 core, ck, cv, cgb, qraw = m5_deltanet_tree_rht128(
                     qkvzba, rec["conv1d_w"], self.conv_list[slot], self.S_list[slot],
                     rec["A_exp_neg"], rec["dt_bias"], rec["dn_norm_w"], rec["rht_attn_out"],
                     tr["path_nodes"], tr["path_wr"], tr["node_anc3"], rec["dn_norm_eps"],
                 )
                 dn_caches[slot] = (qraw, ck, cv, cgb)
-                delta = self._mm_target(core, rec["W_out"], splits=sp8, T_tile=16)
+                delta = self._mm_target(core, rec, "W_out", splits=sp8, T_tile=16)
 
             x, h = m5_add_rmsnorm_rht128_split(x, delta, rec["post_norm_w"], rec["rht_mlp_in"], splits=sp8)
-            gu = self._mm_target(h, rec["W_gate_up"], splits=1, T_tile=16)
+            gu = self._mm_target(h, rec, "W_gate_up", splits=1, T_tile=16)
             act = m5_silu_mul_rht128_split(gu, rec["rht_mlp_down"], splits=1)
-            delta = self._mm_target(act, rec["W_down"], splits=sp6, T_tile=16)
+            delta = self._mm_target(act, rec, "W_down", splits=sp6, T_tile=16)
             if li + 1 < 32:
                 x, h = m5_add_rmsnorm_rht128_split(x, delta, self.layers[li + 1]["in_norm_w"], self.layers[li + 1]["rht_attn_in"], splits=sp6)
                 if li == 10:
@@ -1452,6 +1560,79 @@ class Turbo4MLXEngine:
                     mode="autospec",
                     backend=self.backend_name,
                 )
+
+
+def load_turbo4_trainable_mlx(model_dir: str | Path, *, verify: bool = True):
+    """Load the frozen Turbo4 target into mlx_lm's differentiable Qwen3.5 model."""
+    from mlx_lm.models.qwen3_5 import Model, ModelArgs
+    from mlx_lm.utils import load_tokenizer
+
+    class Turbo4Model(Model):
+        @property
+        def layers(self):
+            # Checkpointing replaces layers in place. mlx_lm's pipeline_layers is a slice.
+            return self.model.layers
+
+        def __call__(self, inputs, cache=None, input_embeddings=None):
+            # MLX's vector attention kernel (<= 8 queries) lacks the logsumexp
+            # needed for backward. A causal right pad selects the full kernel.
+            n = (inputs if input_embeddings is None else input_embeddings).shape[1]
+            if self.training and cache is None and n <= 8:
+                if input_embeddings is None:
+                    inputs = mx.pad(inputs, [(0, 0), (0, 9 - n)])
+                else:
+                    input_embeddings = mx.pad(input_embeddings, [(0, 0), (0, 9 - n), (0, 0)])
+                return super().__call__(inputs, cache, input_embeddings)[:, :n]
+            return super().__call__(inputs, cache, input_embeddings)
+
+    path = Path(model_dir)
+    manifest = _load_manifest(path, verify)
+    config = json.loads((path / "config.json").read_text())
+    # The upstream model ties these weights, but Turbo4 packs the output head separately.
+    config.get("text_config", config)["tie_word_embeddings"] = False
+    model = Turbo4Model(ModelArgs.from_dict(config))
+    model.model.embed_tokens.weight = _load_embedding(path / manifest.get("embed_file", "embed_tokens.safetensors"))
+
+    with _SafetensorsReader(path / manifest.get("weights_file", "weights.safetensors")) as f:
+        def read(key):
+            return mx.array(f.get_numpy(key), dtype=mx.float32)
+
+        def packed(key):
+            return f.get_numpy(f"{key}.q"), f.get_numpy(f"{key}.s")
+
+        model.language_model.lm_head = Turbo4LinearMLX(pack_mlx_qmv(*packed("lm_head")), read("rht.lm_head"))
+        # Qwen stores RMSNorm offsets, while mlx_lm expects the effective weights.
+        model.model.norm.weight = 1 + read("final_norm_w")
+        for meta in manifest["layers"]:
+            idx = int(meta["idx"])
+            layer, p = model.layers[idx], f"L{idx}"
+            layer.input_layernorm.weight = 1 + read(f"{p}.in_norm_w")
+            layer.post_attention_layernorm.weight = 1 + read(f"{p}.post_norm_w")
+            if meta["is_fa"]:
+                layer.self_attn.q_norm.weight = 1 + read(f"{p}.q_norm_w")
+                layer.self_attn.k_norm.weight = 1 + read(f"{p}.k_norm_w")
+            else:
+                attn = layer.linear_attn
+                attn.conv1d.weight = read(f"{p}.conv1d_w").astype(mx.bfloat16)[..., None]
+                attn.A_log = mx.log(-read(f"{p}.A_exp_neg"))
+                attn.dt_bias = read(f"{p}.dt_bias")
+                attn.norm.weight = read(f"{p}.dn_norm_w")
+                attn.norm.eps = float(meta["dn_norm_eps"])
+
+            for key, rotation, projections in _projection_groups(meta["is_fa"]):
+                q, s = packed(f"{p}.{key}")
+                signs = read(f"rht.{p}.{rotation}")
+                lo = 0
+                for proj, rows in projections:
+                    parent, attr = proj.split(".")
+                    w = pack_mlx_qmv(q[lo:lo + rows], s[lo:lo + rows])
+                    setattr(getattr(layer, parent), attr, Turbo4LinearMLX(w, signs))
+                    lo += rows
+
+    model.freeze()
+    model.train()
+    mx.eval(model.parameters())
+    return model, load_tokenizer(path)
 
 
 def load_turbo4(

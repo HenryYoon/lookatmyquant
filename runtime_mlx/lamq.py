@@ -69,8 +69,13 @@ def _rot_fn(A: int, p: int, n: int, transpose: bool):
         shp = x.shape
         X = x.reshape(*shp[:-1], A, p)  # kron(A, P') x = vec(A X P'ᵀ), X the row-major reshape
         X = mx.swapaxes(mx.hadamard_transform(mx.swapaxes(X, -1, -2), scale=1.0), -1, -2)  # A along the 2^a axis
-        if p > 1:  # a broadcast product, not a matmul: float32 matmul on the GPU is not exact enough here
-            X = (X[..., None, :] * P).sum(-1)
+        if p > 1:
+            # A broadcast product expands a 512 x 9216 prompt to 1.36 GB
+            # for p=72. Indexed matmul keeps float32 products even on M5.
+            if x.size > n:
+                X = mx.gather_mm(X.reshape(-1, p), P.T, lhs_indices=mx.array([0], mx.uint32))
+            else:
+                X = (X[..., None, :] * P).sum(-1)
         y = (X * norm).reshape(shp)
         return y * s if transpose else y
     return mx.compile(f)

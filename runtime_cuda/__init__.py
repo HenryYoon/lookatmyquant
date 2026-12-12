@@ -1,4 +1,4 @@
-"""Text inference for LookAtMyQuant Inkling-2-Mini on NVIDIA CUDA."""
+"""Text inference and LoRA training for LookAtMyQuant models on NVIDIA CUDA."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -13,6 +13,23 @@ from .downloads import resolve_path, resolve_with_hub_cache
 
 THINKING_TOKEN = "<|content_thinking|>"
 _MODEL_DRAFTER = object()
+_LORA_EXPORTS = ("attach_adapter", "detach_adapters", "attach_lora_modules", "train_lora_torch")
+__all__ = [
+    *_LORA_EXPORTS, "load_lamq_torch", "LoadedModel", "THINKING_TOKEN", "eos_ids", "load_drafter",
+    "open_model", "prepare_multimodal_inputs", "resolve_path", "resolve_with_hub_cache", "stream_tokens",
+]
+
+
+def __getattr__(name: str):
+    if name == "load_lamq_torch":
+        from .lamq_torch import load_lamq_torch
+
+        return load_lamq_torch
+    if name in _LORA_EXPORTS:
+        from . import lora
+
+        return getattr(lora, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -32,6 +49,8 @@ class LoadedModel:
 
     @property
     def device(self):
+        if self.engine == "lamq_torch":
+            return str(self.target.device)
         return f"cuda:{self.ordinal}"
 
     @property
@@ -63,10 +82,17 @@ def _ordinal(device):
     return int(match[1])
 
 
+def _attach_adapter(target, adapter):
+    if adapter is not None:
+        from .lora import attach_adapter
+
+        attach_adapter(target, adapter)
+
+
 @contextmanager
 def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full",
                global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None,
-               vision=None, vision_mode="auto"):
+               vision=None, vision_mode="auto", adapter=None):
     """Open a packed CUDA decoder and tokenizer. Qwen4 resolves its companion on the first image by default."""
     import os
 
@@ -76,7 +102,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
     eff_codec = resolve_codec(codec)
     selected_kv = global_kv if global_kv is not None else (os.environ.get("LAMQ_CUDA_GLOBAL_KV") or os.environ.get("LAMQ_GLOBAL_KV"))
-    ordinal = _ordinal(device)
+    ordinal = 0 if device == "cpu" else _ordinal(device)
     path = resolve_with_hub_cache(path_or_repo, lambda source: resolve_path(source, revision=revision), revision=revision)
     from transformers import AutoTokenizer
 
@@ -88,6 +114,23 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
     if (vision not in (None, "auto") or vision_mode != "auto") and not str(manifest.get("format", "")).startswith("qwen4-packed"):
         raise ValueError("Vision requires a Qwen4 packed text model")
+    if (path / "lamq.json").is_file() or (path / "artifact.json").is_file():
+        import torch
+        from .lamq_torch import load_lamq_torch
+
+        if drafter not in (None, False, "none"):
+            raise ValueError("--drafter is unavailable for LAMQ and opgraph models on CUDA")
+        dev = f"cuda:{ordinal}" if device != "cpu" and torch.cuda.is_available() else "cpu"
+        target, tokenizer = load_lamq_torch(path, device=dev, adapter=adapter)
+        loaded = LoadedModel(target, path, path_or_repo, "lamq_torch", ordinal)
+        try:
+            yield loaded, tokenizer
+        finally:
+            loaded.target = None
+        return
+
+    if device == "cpu":
+        raise ValueError("CPU inference requires a LAMQ or opgraph model")
     if manifest:
         if manifest.get("format") in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
             raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
@@ -107,6 +150,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             eng = Turbo4CUDAEngine(path, device=f"cuda:{ordinal}", mtp_variant=mtp_var)
             loaded = LoadedModel(eng, path, path_or_repo, "turbo4", ordinal)
             try:
+                _attach_adapter(eng, adapter)
                 yield loaded, tokenizer
             finally:
                 loaded.target = None
@@ -131,6 +175,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             loaded = LoadedModel(eng, path, path_or_repo, "qwen4", ordinal)
             try:
                 from runtime_mlx.vision_common import VisionProjector
+                _attach_adapter(eng, adapter)
                 loaded.vision = VisionProjector(eng, vision, vision_mode, "cuda")
                 loaded.drafter, loaded.drafter_source = _qwen4_drafter(loaded, drafter)
                 yield loaded, tokenizer
@@ -143,6 +188,10 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
     if drafter is False or drafter == "none":
         drafter = None
+    if adapter is not None:
+        if engine == "native":
+            raise ValueError("--adapter on Inkling CUDA requires the Triton engine (--engine triton)")
+        engine = "triton"
     from .format_metadata import CUSTOM_RTR_FORMATS
     from .inkling.kv_policy import _default_global_kv_mode
     from .inkling.schema import validate_packed_dir
@@ -196,6 +245,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             ordinal,
         )
         try:
+            _attach_adapter(loaded.target, adapter)
             yield loaded, tokenizer
         finally:
             loaded.target = None
@@ -207,7 +257,7 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     if configured is None:
         configured = tokenizer.eos_token_id
     out = {configured} if isinstance(configured, int) else set(configured or ())
-    if model.engine in ("turbo4", "qwen4") and (model.path / "config.json").exists():
+    if model.engine in ("turbo4", "qwen4", "lamq_torch") and (model.path / "config.json").exists():
         cfg = json.loads((model.path / "config.json").read_text())
         cfg_eos = cfg.get("text_config", cfg).get("eos_token_id")
         if isinstance(cfg_eos, int):
@@ -334,6 +384,37 @@ def _triton_tokens(model, ids, limit, eos, blocked, temperature, seed, stats, pr
         logits = target.logits(target.decode_step(ids_gpu, cache))
 
 
+def _lamq_tokens(target, ids, limit, eos, blocked, temperature, top_p, top_k, seed, prefill_chunk):
+    """Prefill once, then feed just the last sampled token to the cached causal LM."""
+    import torch
+
+    from .qwen4.model import _sample_next
+
+    device = target.device
+    generator = None
+    if temperature and seed is not None:
+        generator = torch.Generator(device=device).manual_seed(seed)
+    inputs = torch.tensor([ids], dtype=torch.long, device=device)
+    chunk = prefill_chunk if prefill_chunk and prefill_chunk > 0 else len(ids)
+    cache_args = {}
+    for step in range(limit):
+        # Leave inference mode before yielding control back to the caller.
+        with torch.inference_mode():
+            for part in inputs.split(chunk, dim=1):
+                output = target(input_ids=part, use_cache=True, logits_to_keep=1, **cache_args)
+                # Transformers renamed past_key_values to cache on both input and output.
+                key = "cache" if hasattr(output, "cache") else "past_key_values"
+                cache_args = {key: getattr(output, key)}
+            logits = output.logits[0, -1]
+            if blocked is not None:
+                logits[blocked] = -torch.inf
+            token = _sample_next(logits, temperature, top_p, top_k, generator=generator)
+        yield token
+        if token in eos or step + 1 == limit:
+            return
+        inputs = inputs.new_full((1, 1), token)
+
+
 def prepare_multimodal_inputs(model, ids, images, *, max_length=None):
     """Prepare keyword arguments for Qwen4CUDAModel.forward from a single sequence of token IDs."""
     import torch
@@ -375,7 +456,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         if model.engine == "turbo4"
         else (
             model.target.config.vocab_size
-            if model.engine == "qwen4"
+            if model.engine in ("qwen4", "lamq_torch")
             else (model.target.head.size if model.engine == "native" else model.target.order.numel())
         )
     )
@@ -385,8 +466,8 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("Temperature must be in [0, 2]")
     if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
         raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
-    if model.engine != "qwen4" and (top_p != 1 or top_k):
-        raise ValueError("--top-p and --top-k on CUDA require a Qwen4 model")
+    if model.engine not in ("qwen4", "lamq_torch") and (top_p != 1 or top_k):
+        raise ValueError("--top-p and --top-k on CUDA require a Qwen4, LAMQ or opgraph model")
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
         raise ValueError("Seed must be a 64-bit integer")
     if model.engine == "qwen4" and drafter is not None and (type(draft_block_size) is not int or draft_block_size < 1):
@@ -395,11 +476,16 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("DSpark block size must be at least two")
     if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
-    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4"):
-        raise ValueError("--prefill-chunk on CUDA requires a Qwen4 or Turbo4 model")
+    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4", "lamq_torch"):
+        raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, LAMQ or opgraph model")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
-    if model.engine == "turbo4":
+    if model.engine == "lamq_torch":
+        if prefill_chunk is not None and (type(prefill_chunk) is not int or prefill_chunk < -1):
+            raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
+        tokens = _lamq_tokens(model.target, ids, max_tokens, eos, blocked_token, temperature, top_p, top_k,
+                              seed, prefill_chunk)
+    elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
             temperature=temperature, seed=seed, stats_out=stats,

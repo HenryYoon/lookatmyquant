@@ -7,7 +7,11 @@ per-layer tables, every other weight dense.
 from __future__ import annotations
 
 import json
+import math
+import weakref
+from functools import cache, cached_property
 from pathlib import Path
+from statistics import NormalDist
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -116,8 +120,31 @@ _lookup = mx.fast.metal_kernel(name="lamq_lookup", input_names=["ids", "bucket_o
 FUSE_MAX_N = 12288  # widest input whose rotation runs inside the matrix–vector kernel
 
 
+@cache
 def _levels(bits):
-    return mx.array(np.load(Path(__file__).parent / "ref" / f"lloyd_max_{bits}.npy"))
+    path = Path(__file__).parent / "ref" / f"lloyd_max_{bits}.npy"
+    if path.exists():
+        return mx.array(np.load(path))
+    # Wheels do not ship make_ref.py's fixtures. Reproduce opgraph.nested.lloyd_max
+    # without requiring the compiler's PyTorch dependency on inference machines.
+    normal, n = NormalDist(), 1 << bits
+    bounds = np.array([-math.inf, *(math.sqrt(3) * normal.inv_cdf(i / n) for i in range(1, n)), math.inf])
+    for _ in range(501):
+        density = np.exp(-0.5 * bounds**2) / math.sqrt(2 * math.pi)
+        levels = -np.diff(density) / np.diff([normal.cdf(x) for x in bounds])
+        bounds[1:-1] = (levels[1:] + levels[:-1]) / 2
+    return mx.array(levels.astype(np.float32))
+
+
+def _with_vjp(forward, backward):
+    """Keep custom Metal kernels opaque to autodiff and replay only their transpose."""
+    fn = mx.custom_function(forward)
+    fn.vjp(backward)
+    return fn
+
+
+def _lookup_vjp(ids, cotangent, output):
+    return (mx.zeros_like(ids),)
 
 
 class LMLinear(nn.Module):
@@ -131,16 +158,48 @@ class LMLinear(nn.Module):
         self.levels = _levels(bits) if trellis is None else trellis
         self.trellis = trellis is not None
         self.bits, self.m, self.n = bits, scales.shape[0], s_in.shape[0]
+        self.in_features, self.out_features = int(self.n), int(self.m)
         self.r_in = lamq.Rot(np.array(s_in.astype(mx.float32)))
         self.r_out = None if s_out is None else lamq.Rot(np.array(s_out.astype(mx.float32)))
         # one token: the input rotation and the product in one launch, for inputs narrow enough that the rotation is cheap
         self.fused = lamq.RotGemv(self.r_in, self.codes, self.levels, self.scales, self.m, bits) if self.n <= FUSE_MAX_N and trellis is None else None
         self.freeze()
 
+    def to_lora(self, r=8, scale=20.0, dropout=0.0):
+        from .lora import LAMQLoRALinear
+
+        wrapped = LAMQLoRALinear(self, r=r, scale=scale, dropout=dropout)
+        # Native mlx-lm replaces projections directly, outside attach_adapter().
+        # Gemma's prebuilt single-token stages would bypass those replacements.
+        owner = getattr(self, "_decoder_ref", None)
+        if owner is not None and (decoder := owner()) is not None and hasattr(decoder, "_lamq_fast"):
+            decoder._lamq_on = False
+        return wrapped
+
+    @cached_property
+    def _forward_diff(self):
+        return _with_vjp(self._forward, self._backward)
+
+    def _backward(self, x, gy, output):
+        g = gy.reshape(-1, self.m).astype(mx.float32)
+        if self.r_out is not None:
+            g = self.r_out.fwd(g)
+        dequant = lamq.tr_dequant if self.trellis else lamq.lm_dequant
+        w = dequant(self.codes, self.levels, self.scales, self.m, self.n, self.bits)
+        gx = self.r_in.bwd(g @ w.astype(mx.float32))
+        return (gx.reshape(x.shape).astype(x.dtype),)
+
     def __call__(self, x):
+        return self._forward_diff(x) if self.training else self._forward(x)
+
+    def _forward(self, x):
         lead = x.shape[:-1]
         if self.fused is not None and int(np.prod(lead)) == 1:
-            y = self.fused(x.reshape(-1).astype(mx.bfloat16)).reshape(*lead, self.m)
+            # mlx-lm's compiled trainer replaces state arrays with tracers.
+            # The cached inference kernel still points at the original arrays.
+            fused = (lamq.RotGemv(self.r_in, self.codes, self.levels, self.scales, self.m, self.bits)
+                     if self.training else self.fused)
+            y = fused(x.reshape(-1).astype(mx.bfloat16)).reshape(*lead, self.m)
             if self.r_out is None:
                 return y.astype(x.dtype)
             return self.r_out.bwd(y.astype(mx.float32)).astype(x.dtype)
@@ -191,6 +250,9 @@ class LMTable(nn.Module):
         self.inv = mx.array(np.argsort(np.concatenate(order)).astype(np.int32))  # concatenated bucket outputs → token order
         self._one_kernel_lookup()
         self.freeze()
+        # Exclude both containers, too. Otherwise MLX leaves {} placeholders
+        # in their lists and model.update() tries to assign those to frozen arrays.
+        self.freeze(keys=["buckets", "rows"], recurse=False)
 
     def _one_kernel_lookup(self):
         """Every bucket's codes (or bf16 rows) in one buffer, with per-bucket bits and offsets, so that a lookup is one
@@ -223,7 +285,9 @@ class LMTable(nn.Module):
             lv[bits, : 2 ** bits] = np.array(_levels(bits))
         self.levels_all = mx.array(lv.reshape(-1))
         rot = next((b["rot"] for b in self.buckets if b["kind"] == "lm"), lamq.Rot(np.ones(self.block)))
-        self.A, self.p, self.Pm_bwd = rot.A, rot.p, rot.Pm_bwd
+        # Do not alias a captured state array with a constant inside Rot. The
+        # compiled trainer substitutes only the former during the backward pass.
+        self.A, self.p, self.Pm_bwd = rot.A, rot.p, mx.array(rot.Pm_bwd)
         for (bits, w0, stride, *_), b in zip(binfo, self.buckets):  # the per-bucket arrays (the output head reads them) share the buffer
             if b["kind"] == "lm":
                 b["codes"] = self.codes_all[w0 : w0 + b["codes"].size].reshape(-1, stride)
@@ -239,7 +303,14 @@ class LMTable(nn.Module):
         q = q * b["scales"][local][..., None]
         return b["rot"].bwd(q).reshape(T, self.d)
 
+    @cached_property
+    def _lookup_diff(self):
+        return _with_vjp(self._lookup, _lookup_vjp)
+
     def __call__(self, ids):
+        return self._lookup_diff(ids) if self.training else self._lookup(ids)
+
+    def _lookup(self, ids):
         shp = ids.shape
         flat = ids.reshape(-1)
         if self.fast:
@@ -256,7 +327,28 @@ class LMTable(nn.Module):
             out = mx.where(sel[:, None], self._rows(b, mx.where(sel, loc, 0)), out)
         return out.reshape(*shp, self.d).astype(mx.bfloat16)
 
+    @cached_property
+    def _head_diff(self):
+        return _with_vjp(self._as_linear, self._head_backward)
+
+    def _head_backward(self, h, gy, output):
+        g = gy.reshape(-1, self.V).astype(mx.float32)
+        gh = mx.zeros((g.shape[0], self.d), dtype=mx.float32)
+        for b, rows in zip(self.buckets, self.rows):
+            gb = g[:, rows]
+            if b["kind"] == "dense":
+                gh = gh + gb @ b["W"].astype(mx.float32)
+            else:
+                dequant = lamq.tr_dequant if b["trellis"] else lamq.lm_dequant
+                w = dequant(b["codes"], b["levels"], b["scales"][:, 0].astype(mx.float16),
+                            rows.size, self.d, b["bits"])
+                gh = gh + b["rot"].bwd(gb @ w.astype(mx.float32))
+        return (gh.reshape(h.shape).astype(h.dtype),)
+
     def as_linear(self, h):
+        return self._head_diff(h) if self.training else self._as_linear(h)
+
+    def _as_linear(self, h):
         """h @ Eᵀ for every row; each bucket: S ⊙ (L[Q] · R h) in its own basis."""
         lead = h.shape[:-1]
         if self._head is not None and h.size == self.d:  # one token: fastpath.head, one launch
@@ -305,9 +397,14 @@ def load(path):
     dense = {k: v for k, v in W.items() if k not in coded and not k.endswith(aux) and not k.startswith("trellis.")}
     model.load_weights(list(model.sanitize(dense).items()), strict=False)
     rename = lambda n: next(iter(model.sanitize({n: mx.zeros((1,))})))  # Hugging Face name → mlx_lm name
+    decoder = getattr(getattr(model, "language_model", model), "model", None)
     for name, m in meta["matrices"].items():
-        _set(model, rename(name).removesuffix(".weight"), LMLinear(W[f"{name}.codes"], W[f"{name}.scales"], W[f"{name}.s_in"], W.get(f"{name}.s_out"), m["bits"],
-                                                                   trellis[m["bits"]] if m.get("family") == "tr" else None))
+        projection = LMLinear(W[f"{name}.codes"], W[f"{name}.scales"], W[f"{name}.s_in"],
+                              W.get(f"{name}.s_out"), m["bits"],
+                              trellis[m["bits"]] if m.get("family") == "tr" else None)
+        if isinstance(decoder, nn.Module):
+            projection._decoder_ref = weakref.ref(decoder)
+        _set(model, rename(name).removesuffix(".weight"), projection)
     for name, t in meta["tables"].items():
         _set(model, rename(name).removesuffix(".weight"), LMTable(W, name, t, trellis))
     model.eval()

@@ -25,6 +25,7 @@ import json
 import math
 import os
 import sys
+from functools import cached_property
 from pathlib import Path
 
 import mlx.core as mx
@@ -253,6 +254,7 @@ class Product:
         codes, scales, rowmap, tables, dims, group_of = [], [], [], [], [], []
         w_off = r_off = t_off = tg0 = 0
         widths = set()
+        self.group_ranges = []
         for g in groups:
             k, scalar = int(g["bits"]), g.get("scalar", False)
             c = np.ascontiguousarray(g["codes"], dtype=np.uint32)
@@ -275,6 +277,8 @@ class Product:
             t = np.concatenate([t, np.zeros((-len(t)) % 4, dtype)])   # each table on an 8-byte boundary at least
             # a threadgroup stays on one group (one table in its core's cache) and takes that group's row blocks in turn
             ntg = max(1, min(-(-rows // (RPS * sg)), round(threadgroups * work[len(dims) // D] / sum(work))))
+            if not interleave:
+                self.group_ranges.append((tg0, ntg, rows))
             dims += [ntg, rows, wpr, w_off, r_off, t_off, width_code(k, wg, scalar), int(g.get("input", 0)) * n]
             group_of += [(len(dims) // D - 1, i) for i in range(ntg)]
             codes.append(c.reshape(-1)); scales.append(np.asarray(g["scales"], dtype=np.float32)); rowmap.append(np.asarray(g["rows"], dtype=np.int32)); tables.append(t)
@@ -320,14 +324,23 @@ def _dense_kernel(n, kind, widths, out_t, sg):
     return _DENSE[key]
 
 
-def _product_dense(self, dtype=mx.float16, rowmap=None):
+def _product_dense(self, dtype=mx.float16, rowmap=None, *, group=None):
     """The groups' weights as a dense (size × n) matrix, each row scaled and at its output position (or at
     rowmap's, an int32 array like the product's own map)."""
     out_t = {mx.float16: "half", mx.float32: "float", mx.bfloat16: "bfloat16_t"}[dtype]
     kernel = _dense_kernel(self.n, self.kind, self.widths, out_t, self.sg)
     args = self.args if rowmap is None else [*self.args[:2], rowmap, *self.args[3:]]
-    return kernel(inputs=args, grid=(self.n_tg * self.sg * 32, 1, 1), threadgroup=(self.sg * 32, 1, 1),
-                  output_shapes=[(self.size, self.n)], output_dtypes=[dtype])[0]
+    ntg, size = self.n_tg, self.size
+    if group is not None:
+        # A table bucket owns one group. A stage reader can own several
+        # consecutive groups with different codecs for the same projection.
+        ranges = self.group_ranges[group] if isinstance(group, slice) else [self.group_ranges[group]]
+        start = ranges[0][0]
+        ntg = sum(r[1] for r in ranges)
+        size = sum(r[2] for r in ranges)
+        args = [*args[:-1], args[-1][2 * start : 2 * (start + ntg)]]
+    return kernel(inputs=args, grid=(ntg * self.sg * 32, 1, 1), threadgroup=(self.sg * 32, 1, 1),
+                  output_shapes=[(size, self.n)], output_dtypes=[dtype])[0]
 
 
 Product.dense = _product_dense
@@ -336,9 +349,12 @@ Product.dense = _product_dense
 # ----------------------------------------------------------------------------- the model
 
 try:
-    from . import lamq
+    from . import lamq, lora_io
+    from .model import _lookup_vjp, _with_vjp
 except ImportError:  # run as a script beside lamq.py
     import lamq
+    import lora_io
+    from model import _lookup_vjp, _with_vjp
 sys.modules.setdefault("lamq", lamq)
 
 
@@ -427,7 +443,9 @@ class Stage:
         self.rot = lamq.Rot(np.asarray(signs, dtype=np.float32))
         self.rot1 = Rotate1(self.rot)
         groups, off, self.slices = [], 0, {}
+        self._reader_groups = {}
         for attr, m, gs in mats:
+            self._reader_groups[off, off + m] = slice(len(groups), len(groups) + len(gs))
             groups += [{**g, "rows": np.asarray(g["rows"], dtype=np.int64) + off} for g in gs]
             self.slices[attr] = (off, off + m)
             off += m
@@ -438,6 +456,36 @@ class Stage:
         self._lora_pair = None
         self._x = self._y = None
         self._left = 0
+        self._diff = {}
+
+    def forward_diff(self, x):
+        return self.forward_slice_diff(x, 0, self.product.size)
+
+    def forward_slice_diff(self, x, lo, hi):
+        # Cache functions only. Activations and decoded weights must never survive
+        # the call, including when checkpointing replays a subset of projections.
+        key = (lo, hi)
+        if key not in self._diff:
+            groups = self._reader_groups.get(key)
+
+            def weights():
+                if groups is None:
+                    return self.product.dense(mx.float16)[lo:hi]
+                return self.product.dense(mx.float16, self.product.args[2] - lo, group=groups)
+
+            def forward(x):
+                xf = x.reshape(-1, self.n).astype(mx.float32)
+                xr = self.rot.fwd(xf).astype(mx.float16)
+                y = xr @ weights().T
+                return y.reshape(*x.shape[:-1], hi - lo).astype(x.dtype)
+
+            def backward(x, gy, output):
+                g = gy.reshape(-1, hi - lo).astype(mx.float32)
+                gx = (g.astype(mx.float16) @ weights()).astype(mx.float32)
+                return (self.rot.bwd(gx).reshape(x.shape).astype(x.dtype),)
+
+            self._diff[key] = _with_vjp(forward, backward)
+        return self._diff[key](x)
 
     def single(self, x, x1=None):
         """One vector (n,): every matrix's output, side by side. With x1, the input is silu(x) · x1."""
@@ -498,8 +546,16 @@ class StageLinear(nn.Module):
         super().__init__()
         self._stage = [stage]  # in a list: not a child module or parameter
         self.lo, self.hi = stage.slices[attr]
+        self.in_features, self.out_features = int(stage.n), int(self.hi - self.lo)
+
+    def to_lora(self, r=8, scale=20.0, dropout=0.0):
+        from .lora import LAMQLoRALinear
+
+        return LAMQLoRALinear(self, r=r, scale=scale, dropout=dropout)
 
     def __call__(self, x):
+        if self.training:
+            return self._stage[0].forward_slice_diff(x, self.lo, self.hi)
         return self._stage[0](x)[..., self.lo : self.hi]
 
 
@@ -543,6 +599,7 @@ class FastTable(nn.Module):
         super().__init__()
         kind = kind or TABLE
         self.head = bool(head)
+        self.training_dtype = mx.float32
         self.V, self.n = meta["shape"]
         groups, signs, bucket_of, local_of, order = [], [], np.zeros(self.V, np.uint16), np.zeros(self.V, np.int32), []
         for i, b in enumerate(meta["buckets"]):
@@ -562,6 +619,7 @@ class FastTable(nn.Module):
         self.ones = mx.ones((self.n,), mx.float32)
         self.bucket_of, self.local_of = mx.array(bucket_of), mx.array(local_of)
         order = np.concatenate(order)
+        self.order = mx.array(order, dtype=mx.int32)
         self.bounds = np.cumsum([0] + [len(g["rows"]) for g in groups])
         pos = np.empty(self.V, np.int32)
         pos[order] = np.arange(self.V, dtype=np.int32)   # a token's place when the buckets sit one after another
@@ -577,7 +635,14 @@ class FastTable(nn.Module):
     def __call__(self, x):
         return self.as_linear(x) if self.head else self.rows(x)
 
+    @cached_property
+    def _rows_diff(self):
+        return _with_vjp(self._rows, _lookup_vjp)
+
     def rows(self, ids):
+        return self._rows_diff(ids) if self.training else self._rows(ids)
+
+    def _rows(self, ids):
         shape = ids.shape
         flat = ids.reshape(-1).astype(mx.int32)
         T = flat.shape[0]
@@ -585,21 +650,39 @@ class FastTable(nn.Module):
         e, bucket = self.lookup(inputs=[flat, self.bucket_of, self.local_of, codes, scales, tables, dims], grid=(self.n, T, 1),
                                 threadgroup=(64, 1, 1), output_shapes=[(T, self.n), (T,)], output_dtypes=[mx.float32, mx.int32])
         out = self.rot._b(e, self.ones, self.rot.P_bwd) * self.signs[bucket]   # Rᵀ: Hᵀ, then the bucket's signs
-        return out.reshape(*shape, self.n)
+        return out.reshape(*shape, self.n).astype(self.training_dtype if self.training else mx.float32)
+
+    @cached_property
+    def _head_diff(self):
+        return _with_vjp(self._as_linear, self._head_backward)
+
+    def _head_backward(self, h, gy, output):
+        g = gy.reshape(-1, self.V)
+        gh = mx.zeros((g.shape[0], self.n), mx.float32)
+        for i in range(self.nb):
+            lo, hi = int(self.bounds[i]), int(self.bounds[i + 1])
+            w = self.product.dense(mx.float16, self.by_bucket - lo, group=i)
+            gx = g[:, self.order[lo:hi]].astype(mx.float16) @ w
+            gh = gh + self.rot._b(gx.astype(mx.float32), self.signs[i], self.rot.P_bwd)
+        return (gh.reshape(h.shape).astype(h.dtype),)
 
     def as_linear(self, h):
+        return self._head_diff(h) if self.training else self._as_linear(h)
+
+    def _as_linear(self, h):
         lead = h.shape[:-1]
         T = math.prod(lead)
         x = h.reshape(T, self.n).astype(mx.float32)
         if T == 1:
             xr = self.rot.fwd(mx.broadcast_to(x, (self.nb, self.n)))      # every bucket's rotation of the one vector
             return self.product(xr).reshape(*lead, self.V)
-        W = self.product.dense(mx.float16, self.by_bucket)
+        W = None if self.training else self.product.dense(mx.float16, self.by_bucket)
         outs = []
         for i in range(self.nb):
             lo, hi = int(self.bounds[i]), int(self.bounds[i + 1])
             xi = self.rot._f(x, self.signs[i], self.rot.P_fwd).astype(mx.float16)
-            outs.append(xi @ W[lo:hi].T)
+            w = self.product.dense(mx.float16, self.by_bucket - lo, group=i) if W is None else W[lo:hi]
+            outs.append(xi @ w.T)
         return mx.concatenate(outs, axis=-1)[:, self.inverse].astype(mx.float32).reshape(*lead, self.V)
 
     def chunked_log_probs(self, h, targets, *, W_dense=None, chunk: int = 64) -> mx.array:
@@ -1064,37 +1147,16 @@ def load(path, kind=None, verify=True, fuse=None, kv_mode=None):
 
 def _layer_suffix(name: str) -> str:
     """Normalize `model.language_model.layers.12.mlp.down_proj` -> `layers.12.mlp.down_proj`."""
+    name = lora_io.canonical_module_name(name)
+    # Older Sentinel dictionaries can have arbitrary prefixes before layers.
     idx = name.find("layers.")
-    return (name[idx:] if idx >= 0 else name).removesuffix(".weight")
+    return name[idx:] if idx >= 0 else name
 
 
 def _load_peft_lora_weights(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray, float]]:
-    """Load standard PEFT LoRA safetensors directory or file into `{mod_name: (A, B, scale)}`."""
-    if path.is_dir():
-        st_path = path / "adapter_model.safetensors"
-        cfg_path = path / "adapter_config.json"
-    else:
-        st_path = path
-        cfg_path = path.parent / "adapter_config.json"
-    if not st_path.exists():
-        raise FileNotFoundError(f"Missing LoRA safetensors file: {st_path}")
-    scale = 1.0
-    if cfg_path.exists():
-        cfg = json.loads(cfg_path.read_text())
-        r = float(cfg.get("r", 16))
-        alpha = float(cfg.get("lora_alpha", 2.0 * r))
-        scale = alpha / math.sqrt(r) if cfg.get("use_rslora") else alpha / r
-    raw = mx.load(str(st_path))
-    parsed: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
-    for k, val in raw.items():
-        if k.endswith(".lora_A.weight"):
-            base = k[: -len(".lora_A.weight")]
-            kb = f"{base}.lora_B.weight"
-            if kb in raw:
-                a_np = np.asarray(val.astype(mx.float32))
-                b_np = np.asarray(raw[kb].astype(mx.float32))
-                parsed[base] = (a_np, b_np, scale)
-    return parsed
+    """Preserve the legacy raw module keys for direct callers."""
+    adapter = lora_io.load_adapter(path)
+    return {adapter.raw_names[name]: entry for name, entry in adapter.weights.items()}
 
 
 def _lora_add_plain_1_impl(x: mx.array, a_t: mx.array, b_t: mx.array, alpha: mx.array, y: mx.array) -> mx.array:
@@ -1424,37 +1486,28 @@ class LoRACartridgeBank:
     def add_cartridge(
         self,
         name: str,
-        weights: dict[str, tuple] | str | Path,
+        weights: dict[str, tuple] | lora_io.AdapterSource,
         *,
         quantize_q8: bool = False,
         group_size: int = 64,
         dtype=mx.float16,
     ) -> dict[str, int]:
         """Register and compile a LoRA cartridge from a dict, `.npz`, or PEFT directory / `.safetensors`."""
-        if isinstance(weights, (str, Path)):
-            p = Path(weights)
-            if p.is_dir() or p.suffix == ".safetensors":
-                weights = _load_peft_lora_weights(p)
-            else:
-                npz = np.load(p, allow_pickle=False)
-                parsed: dict[str, tuple] = {}
-                for k in npz.files:
-                    if k.endswith(".lora_A"):
-                        base = k[: -len(".lora_A")]
-                        sc = float(npz[f"{base}.scale"]) if f"{base}.scale" in npz.files else 1.0
-                        parsed[base] = (npz[k], npz[f"{base}.lora_B"], sc)
-                weights = parsed
+        if isinstance(weights, (str, Path, lora_io.AdapterSpec)):
+            weights = lora_io.load_adapter(weights).weights
 
         stage_parts: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = {}
         matched = 0
         for mod_name, entry in weights.items():
-            A_raw, B_raw, scale = entry
+            A_raw, B_raw, scale = (*entry, 1.0) if len(entry) == 2 else entry
             hit = self._suffix_to_stage.get(_layer_suffix(str(mod_name)))
             if hit is None:
                 continue
             st, _attr, lo, hi = hit
             a_np = np.asarray(A_raw, dtype=np.float32)
             b_np = np.asarray(B_raw, dtype=np.float32) * float(scale)
+            if a_np.ndim != 2 or a_np.shape[1] != st.n or b_np.shape != (hi - lo, a_np.shape[0]):
+                raise ValueError(f"Incompatible LoRA shapes for {mod_name}: {a_np.shape}, {b_np.shape}")
             stage_parts.setdefault(id(st), []).append((lo, hi, a_np, b_np))
             matched += 1
 
@@ -1553,6 +1606,7 @@ class LoRACartridgeBank:
         if not active:
             self.enabled = False
             for st in self._stages:
+                st._x = st._y = None
                 st._lora_pair = None
             return []
         self.enabled = True
@@ -1561,6 +1615,7 @@ class LoRACartridgeBank:
             for nm, w in active
         ]
         for st in self._stages:
+            st._x = st._y = None
             sid = id(st)
             items = tuple((cmap[sid], a_arr) for cmap, a_arr in alphas if sid in cmap)
             st._lora_pair = items if items else None

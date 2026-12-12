@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 
 def _fix_nvrtc() -> None:
@@ -56,6 +57,15 @@ def _unpack_nibbles_u8(q_pack2: torch.Tensor) -> torch.Tensor:
     out[:, 0::2] = q_pack2 & 15
     out[:, 1::2] = (q_pack2 >> 4) & 15
     return out
+
+
+def _add_loras(rec, stage, x, y):
+    """Update only the adapter's rows of a fused projection, preserving the kernel's output buffer."""
+    if rec.get("user_loras") and (loras := rec["user_loras"].get(stage)):
+        xf = x.float()
+        for start, a_rot, b in loras:
+            delta = F.linear(F.linear(xf, a_rot), b)
+            y[:, start : start + b.shape[0]].add_(delta.to(y.dtype))
 
 
 class _SuffixLookup:
@@ -580,6 +590,65 @@ class Turbo4CUDAEngine:
         self.mtp_W_down = self._pack_mtp_out(fm.get_tensor(f"{pref}.W_down.q"), fm.get_tensor(f"{pref}.W_down.s"))
         self.mtp_down_rht = fm.get_tensor(f"{pref}.W_down.rht").to(device=self.device, dtype=torch.float32).contiguous()
 
+    def _lora_slices(self):
+        """Map HF projections to packed output rows. Machete can pad the end of W_qkvzba."""
+        for i, rec in enumerate(self.layers):
+            core = rec["rht_attn_out"].numel()
+            hidden = rec["rht_attn_in"].numel()
+            intermediate = rec["rht_mlp_down"].numel()
+            if rec["is_fa"]:
+                # Each query head includes its gate. Keys and values follow all query heads.
+                kv = (rec["W_qkv"][-2] - 2 * core) // 2
+                attn = "self_attn"
+                inputs = (("q_proj", 2 * core), ("k_proj", kv), ("v_proj", kv))
+                output = "o_proj"
+            else:
+                heads = rec["dt_bias"].numel()
+                attn = "linear_attn"
+                inputs = (("in_proj_qkv", 2 * core), ("in_proj_z", core),
+                          ("in_proj_b", heads), ("in_proj_a", heads))
+                output = "out_proj"
+            for stage, group, parts in (
+                ("attn_in", attn, inputs),
+                ("attn_out", attn, ((output, hidden),)),
+                ("mlp_in", "mlp", (("gate_proj", intermediate), ("up_proj", intermediate))),
+                ("mlp_down", "mlp", (("down_proj", hidden),)),
+            ):
+                start = 0
+                for proj, rows in parts:
+                    name = f"layers.{rec['idx']}.{group}.{proj}"
+                    yield name, (i, stage, start, rows)
+                    start += rows
+
+    @torch.no_grad()
+    def attach_adapter(self, loaded_adapters) -> int:
+        """Replace target-model adapters between requests. The speculative drafter stays frozen."""
+        from ..lamq_torch import rht128_fwd
+        from ..lora import _adapter_pairs
+
+        slices = dict(self._lora_slices())
+        targets = {
+            name: (self.layers[i]["rht_" + stage].numel(), rows, self.device)
+            for name, (i, stage, _, rows) in slices.items()
+        }
+        pairs = list(_adapter_pairs(loaded_adapters, targets))
+        staged = [{} for _ in self.layers]
+        for name, _, a, b in pairs:
+            i, stage, start, _ = slices[name]
+            a_rot = rht128_fwd(a, self.layers[i]["rht_" + stage])
+            staged[i].setdefault(stage, []).append((start, a_rot, b))
+        self._invalidate_graphs()
+        for rec, loras in zip(self.layers, staged):
+            rec["user_loras"] = loras
+        return len(pairs)
+
+    def clear_adapters(self) -> None:
+        """Drop captured pointers before releasing the adapter tensors."""
+        if any(rec.get("user_loras") for rec in self.layers):
+            self._invalidate_graphs()
+            for rec in self.layers:
+                rec.pop("user_loras", None)
+
     def reset_caches(self) -> None:
         self.S_all.zero_()
         self.conv_all.zero_()
@@ -621,6 +690,16 @@ class Turbo4CUDAEngine:
         else:
             self._k["fa_tree"](*args, **kwargs)
 
+    def _invalidate_graphs(self) -> None:
+        # Graphs embed cache strides and adapter addresses. Release them before either changes.
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.dense_graph = None
+        self.verify_graphs.clear()
+        self.draft_graphs.clear()
+        self.mtp_sync_graphs.clear()
+        self.graph_pool = torch.cuda.graph_pool_handle() if self.device.type == "cuda" else None
+
     def _ensure_seq(self, needed: int, *, preserve: int = 0) -> None:
         if needed <= self.max_seq:
             return
@@ -628,15 +707,8 @@ class Turbo4CUDAEngine:
             raise ValueError(f"Requested sequence length {needed} exceeds Turbo4 context limit {self.context_limit}")
         new_max = min(self.context_limit, max(((needed + 255) // 256) * 256, self.max_seq * 2))
 
-        # Captured kernels store both the addresses and the sequence stride of the caches.
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        self.dense_graph = None
-        self.verify_graphs.clear()
-        self.draft_graphs.clear()
-        self.mtp_sync_graphs.clear()
+        self._invalidate_graphs()
         self.max_seq = 0  # A subsequent prefill can retry if an allocation fails.
-        self.graph_pool = torch.cuda.graph_pool_handle()
         self._set_rope_tables(new_max)
         cache_names = ("K_all", "V_all", "mtp_K", "mtp_V")
         for name in cache_names:
@@ -701,6 +773,7 @@ class Turbo4CUDAEngine:
             if rec["is_fa"]:
                 slot = rec["fa_slot"]
                 qkv = self._mm_wide(h, rec["W_qkv"], schedule=self.sc_qkv)
+                _add_loras(rec, "attn_in", h, qkv)
                 if is_tree:
                     k["fa_kv_prep"](
                         qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab,
@@ -734,6 +807,7 @@ class Turbo4CUDAEngine:
             else:
                 slot = rec["dn_slot"]
                 qkvzba = self._mm_wide(h, rec["W_qkvzba"], schedule=self.sc_qkv)
+                _add_loras(rec, "attn_in", h, qkvzba)
                 if is_tree:
                     k["dn_tree"](
                         qkvzba, rec["conv1d_w"], self.conv_all[slot], self.S_all[slot],
@@ -755,12 +829,15 @@ class Turbo4CUDAEngine:
                     )
                 delta = self._mm_target_out(self.core_buf, M, rec["W_out"])
 
+            _add_loras(rec, "attn_out", self.core_buf[:M], delta)
             k["add_rmsnorm_rht128"](x, delta, rec["post_norm_w"], rec["rht_mlp_in"], out=h)
             gu = self._mm_wide(h, rec["W_gate_up"], schedule=self.sc_gu)
+            _add_loras(rec, "mlp_in", h, gu)
             k["silu_mul_rht128"](gu, rec["rht_mlp_down"], out=self.act_buf[:M])
             delta = self._mm_target_out(self.act_buf, M, rec["W_down"])
+            _add_loras(rec, "mlp_down", self.act_buf[:M], delta)
 
-            if li + 1 < 32:
+            if li + 1 < len(self.layers):
                 k["add_rmsnorm_rht128"](x, delta, self.layers[li + 1]["in_norm_w"], self.layers[li + 1]["rht_attn_in"], out=h)
                 if li == 10:
                     self.h10_buf[:M].copy_(x)
@@ -1030,6 +1107,7 @@ class Turbo4CUDAEngine:
                 slot = rec["fa_slot"]
                 keys, values = self.K_all[slot], self.V_all[slot]
                 qkv = self._mm_wide_prefill(h, rec["W_qkv"], schedule=self.sc_qkv)
+                _add_loras(rec, "attn_in", h, qkv)
                 k["fa_kv_prep"](qkv, rec["k_norm_w"], self.cos_tab, self.sin_tab,
                                 self.base_pos_buf, depths, keys, values, max_seq=self.max_seq, write_to_cache=True)
                 q = k["fa_q_prep"](qkv, rec["q_norm_w"], self.cos_tab, self.sin_tab, start)
@@ -1040,17 +1118,21 @@ class Turbo4CUDAEngine:
             else:
                 slot = rec["dn_slot"]
                 qkv = self._mm_wide_prefill(h, rec["W_qkvzba"], schedule=self.sc_qkv)
+                _add_loras(rec, "attn_in", h, qkv)
                 k["dn_tree"](qkv, rec["conv1d_w"], self.conv_all[slot], self.S_all[slot],
                              rec["A_exp_neg"], rec["dt_bias"], rec["dn_norm_w"], rec["rht_attn_out"],
                              path, anc3, core_out_fp16=core, update_inplace=True, norm_eps=rec["dn_norm_eps"])
                 out_weight = rec["W_out"]
             del qkv
             delta = self._mm_out_prefill(core, out_weight, out=delta)
+            _add_loras(rec, "attn_out", core, delta)
             k["add_rmsnorm_rht128"](x, delta, rec["post_norm_w"], rec["rht_mlp_in"], out=h)
             gu = self._mm_wide_prefill(h, rec["W_gate_up"], schedule=self.sc_gu)
+            _add_loras(rec, "mlp_in", h, gu)
             k["silu_mul_rht128"](gu, rec["rht_mlp_down"], out=act)
             del gu
             delta = self._mm_out_prefill(act, rec["W_down"], out=delta)
+            _add_loras(rec, "mlp_down", act, delta)
 
             if li + 1 < len(self.layers):
                 nxt = self.layers[li + 1]
@@ -1115,6 +1197,13 @@ class Turbo4CUDAEngine:
             prefill_chunk = int(os.environ.get("LAMQ_TURBO4_PREFILL_CHUNK", "256"))
         chunk = max(1, prefill_chunk)
         self._ensure_seq(min(T + 64, self.context_limit), preserve=0)
+        if self.dense_graph is None:
+            # Adapter changes invalidate the entire pool. Capture once, after any cache growth.
+            try:
+                self._capture_default_graphs()
+            except Exception:
+                self._invalidate_graphs()
+                raise
         self.reset_caches()
         sync_mtp = sync_mtp and self.mtp_variant != "none"
         if T == 1 or chunk == 1:

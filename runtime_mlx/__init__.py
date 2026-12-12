@@ -21,9 +21,27 @@ _SENTINEL_EXPORTS = (
     "attach_telemetry",
     "onboard_target",
 )
+_LORA_IO_EXPORTS = (
+    "AdapterSpec",
+    "LoadedAdapter",
+    "convert_adapter",
+    "inspect_adapter",
+    "load_adapter",
+    "save_mlx_adapter",
+    "save_peft_adapter",
+)
+_LORA_EXPORTS = ("attach_adapter", "detach_adapters", "load_for_lora_training", "train_lora_mlx")
 
 
 def __getattr__(name: str):
+    if name in _LORA_IO_EXPORTS:
+        from . import lora_io
+
+        return getattr(lora_io, name)
+    if name in _LORA_EXPORTS:
+        from . import lora
+
+        return getattr(lora, name)
     if name in _SENTINEL_EXPORTS:
         from . import sentinel
 
@@ -32,20 +50,16 @@ def __getattr__(name: str):
 
 
 __all__ = [
-    "AuditVerdict",
+    *_LORA_IO_EXPORTS,
+    *_LORA_EXPORTS,
+    *_SENTINEL_EXPORTS,
     "Chunk",
     "GenerationResult",
     "Runtime",
-    "Sentinel",
-    "TargetProfile",
-    "TargetTelemetryTap",
-    "TelemetryCapture",
-    "attach_telemetry",
     "detect_format",
     "encode_messages",
     "encode_prompt",
     "inspect_model",
     "load",
-    "onboard_target",
     "resolve_path",
 ]

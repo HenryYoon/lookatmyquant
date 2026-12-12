@@ -215,7 +215,9 @@ def main():
         stage_of[n] = (sp[n].shape[1], e["in_seed"])  # a stage's matrices read one input through one rotation (a block's stages share the seed)
         by_stage.setdefault(stage_of[n], []).append(n)
         R[n] = rotations.setdefault(stage_of[n], FastRHT(*stage_of[n]))
-        table = lambda g: e["table"][g["table_index"] * 4096 : (g["table_index"] + 1) * 4096].to(DEV, torch.float32)
+        def table(g, values=e["table"]):
+            start = g["table_index"] * 4096
+            return values[start : start + 4096].to(DEV, torch.float32)
         groups[n] = [(g["rows"].to(DEV), int(g["bits"]), row_code(table(g), int(g["bits"]))) for g in e["row_groups"]]
         scale[n] = e["scales"].to(DEV, torch.float32).clamp_min(1e-12).clone()
         offset = torch.zeros(sp[n].shape[0], dtype=torch.int16)
@@ -809,7 +811,8 @@ def main():
         if step < args.steps and step % args.eval_every == 0:
             opt.zero_grad(set_to_none=True)
             check(step, beta, running)
-    del opt, mean_g
+    opt = None
+    del mean_g
     torch.cuda.empty_cache()
 
     final_gap = gap()

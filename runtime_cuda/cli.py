@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 import sys
@@ -10,6 +10,23 @@ import time
 
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
 from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
+
+
+def add_lora_args(parser):
+    parser.add_argument(
+        "--adapter", action="append", default=None, metavar="PATH[:SCALE]",
+        help="LoRA adapter directory, safetensors/npz file, or HF repo ID "
+             "(PEFT or mlx-lm format; repeat to stack, append :SCALE to weight)",
+    )
+    parser.add_argument(
+        "--adapter-q8", action="store_true",
+        help="MLX opgraph-packed-1 only: quantize attached LoRA weights to 8-bit Metal kernels",
+    )
+
+
+def validate_lora_args(args):
+    if getattr(args, "adapter_q8", False) and args.device != "mlx":
+        raise ValueError("--adapter-q8 is available only with MLX (--device mlx)")
 
 
 def add_drafter_args(parser):
@@ -63,6 +80,24 @@ def qwen4_load_kwargs(args):
     return options
 
 
+def cuda_open_kwargs(args):
+    """Keep generate, chat, serve and benchmark on the same CUDA loader options."""
+    options = {
+        "device": args.device,
+        "engine": getattr(args, "engine", None) or "auto",
+        "revision": getattr(args, "revision", None),
+        "drafter": args.drafter,
+        **qwen4_load_kwargs(args),
+    }
+    if getattr(args, "codec", "full") != "full":
+        options["codec"] = args.codec
+    if getattr(args, "global_kv", None) is not None:
+        options["global_kv"] = args.global_kv
+    if getattr(args, "adapter", None):
+        options["adapter"] = args.adapter
+    return options
+
+
 def _download(args):
     path = resolve_path(args.repo, revision=args.revision, drafter=args.drafter,
                         target=args.target, local_dir=args.directory)
@@ -109,6 +144,8 @@ def _benchmark_prompt_ids(args, tokenizer):
     if args.tokens is not None:
         return args.tokens
     tpl = getattr(tokenizer, "chat_template", "") or ""
+    if not tpl:
+        return tokenizer.encode(args.prompt)
     messages = [{"role": "user", "content": args.prompt}]
     if "reasoning_effort" in tpl:
         effort = args.reasoning_effort
@@ -130,8 +167,6 @@ def _mlx_benchmark_result(args):
 
     if args.engine != "auto" or args.revision is not None:
         raise ValueError("--engine native/triton and --revision require CUDA")
-    if args.codec != "full":
-        raise ValueError("--codec latin is unavailable for Qwen4 MLX")
     if args.max_tokens < 1 or not 0 <= args.temperature <= 2:
         raise ValueError("--max-tokens must be positive and --temperature must be in [0, 2]")
     if args.tokens is not None and args.reasoning_effort != "none":
@@ -141,33 +176,37 @@ def _mlx_benchmark_result(args):
 
     started = time.perf_counter()
     path = resolve_path(args.model)
-    if detect_format(path) != "qwen4-packed-1":
-        raise ValueError("MLX benchmarking requires a packed Qwen4 model")
-    from runtime_mlx.qwen4 import stream_qwen4
-
-    rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv, **qwen4_load_kwargs(args))
-    with closing(rt.model) as model:
+    fmt = detect_format(path)
+    if fmt != "inkling2-packed" and args.codec != "full":
+        raise ValueError("--codec latin requires an Inkling model")
+    if fmt != "qwen4-packed-1" and (args.top_k or args.seed is not None or args.draft_block_size is not None):
+        raise ValueError("--top-k, --seed and --draft-steps on MLX require a packed Qwen4 model")
+    rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv,
+                      adapter=getattr(args, "adapter", None), adapter_q8=getattr(args, "adapter_q8", False),
+                      codec=args.codec,
+                      **qwen4_load_kwargs(args))
+    with closing(rt.model) if hasattr(rt.model, "close") else nullcontext(rt.model) as model:
         load_seconds = time.perf_counter() - started
         inputs = _benchmark_prompt_ids(args, rt.tokenizer)
-        if not inputs or len(inputs) + args.max_tokens - 1 > model.config.max_position_embeddings:
+        if fmt == "qwen4-packed-1":
+            context, vocab_size = model.config.max_position_embeddings, model.config.vocab_size
+        else:
+            cfg = json.loads((path / "config.json").read_text())
+            text = cfg.get("text_config", cfg)
+            context = text.get("max_position_embeddings") or text.get("model_max_length") or 32768
+            vocab_size = text["vocab_size"]
+        if not inputs or len(inputs) + args.max_tokens - 1 > context:
             raise ValueError("prompt is empty or prompt and generation exceed the model context")
-        if any(t < 0 or t >= model.config.vocab_size for t in inputs):
+        if any(t < 0 or t >= vocab_size for t in inputs):
             raise ValueError("Token ID outside the model vocabulary")
-        eos = _eos_ids(rt.tokenizer)
-        for name in ("config.json", "generation_config.json"):
-            if (path / name).is_file():
-                cfg = json.loads((path / name).read_text())
-                stops = cfg.get("text_config", cfg).get("eos_token_id")
-                eos.update([stops] if isinstance(stops, int) else stops or [])
-
         stats = {}
         output = []
         first = last = None
+        eos = _eos_ids(rt.tokenizer, path)
         start = time.perf_counter()
-        with closing(stream_qwen4(
-            model, inputs, max_tokens=args.max_tokens, temp=args.temperature, eos_ids=eos,
-            top_p=args.top_p, top_k=args.top_k, seed=args.seed,
-            drafter=rt.drafter, draft_steps=args.draft_block_size,
+        with closing(rt._token_batches(
+            inputs, max_tokens=args.max_tokens, temp=args.temperature, eos_ids=eos,
+            top_p=args.top_p, top_k=args.top_k, seed=args.seed, draft_steps=args.draft_block_size,
             prefill_chunk=args.prefill_chunk, stats_out=stats,
         )) as chunks:
             for chunk in chunks:
@@ -186,6 +225,7 @@ def _mlx_benchmark_result(args):
 
 def benchmark_result(args):
     validate_draft_args(args)
+    validate_lora_args(args)
     if not 0 <= args.top_p <= 1 or args.top_k < 0:
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
@@ -195,18 +235,7 @@ def benchmark_result(args):
     from . import eos_ids, load_drafter, open_model, stream_tokens
 
     started = time.perf_counter()
-    open_kw = {
-        "device": args.device,
-        "engine": args.engine,
-        "revision": args.revision,
-        "drafter": args.drafter,
-    }
-    if getattr(args, "codec", "full") != "full":
-        open_kw["codec"] = args.codec
-    if getattr(args, "global_kv", None) is not None:
-        open_kw["global_kv"] = args.global_kv
-    open_kw.update(qwen4_load_kwargs(args))
-    with open_model(args.model, **open_kw) as (model, tokenizer):
+    with open_model(args.model, **cuda_open_kwargs(args)) as (model, tokenizer):
         load_seconds = time.perf_counter() - started
         inputs = _benchmark_prompt_ids(args, tokenizer)
         context = len(inputs) + args.max_tokens - 1
@@ -263,21 +292,22 @@ def telemetry(args):
 
 
 def add_benchmark_command(sub):
-    bench = sub.add_parser("benchmark", help="report token IDs and generation timing on CUDA or Qwen4 MLX")
+    bench = sub.add_parser("benchmark", help="report token IDs and generation timing on CUDA or MLX")
     bench.add_argument("model")
     prompt = bench.add_mutually_exclusive_group(required=True)
     prompt.add_argument("--prompt")
     prompt.add_argument("--tokens", type=int, nargs="+")
-    bench.add_argument("--device", default="cuda", help="cuda (default), cuda:N, or mlx for Qwen4 on Apple silicon")
+    bench.add_argument("--device", default="cuda", help="cuda (default), cuda:N, or mlx on Apple silicon")
     bench.add_argument("--engine", choices=("auto", "native", "triton"), default="auto")
     bench.add_argument("--revision")
     bench.add_argument("--max-tokens", type=int, default=32)
     bench.add_argument("--reasoning-effort", default="none")
     bench.add_argument("--temperature", type=float, default=0.)
-    bench.add_argument("--top-p", type=float, default=1.0, help="Qwen4 nucleus sampling probability")
-    bench.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
+    bench.add_argument("--top-p", type=float, default=1.0, help="nucleus sampling probability")
+    bench.add_argument("--top-k", type=int, default=0, help="sampling vocabulary limit (0 uses all tokens)")
     bench.add_argument("--seed", type=int)
     add_drafter_args(bench)
+    add_lora_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
     bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")

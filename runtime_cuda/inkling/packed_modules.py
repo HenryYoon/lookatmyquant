@@ -9,12 +9,12 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..format_metadata import FMT_ID as FMT_ID
+from ..lamq_torch import _PackedLinear, _PackedState
 from .artifacts import open_packed, packed_path
-from .formats import rht_in, rht_out
-from .gemv import packed_gemv
-from .triton_kernels import packed_matmul
+from .formats import decode_lm, decode_trellis, rht_in, rht_out
 
 GEMV_MAX_ROWS = 2  # token rows per matrix up to which the decode GEMV beats the tensor-core kernel
 
@@ -29,46 +29,97 @@ def _signs(a, device) -> torch.Tensor:
     return torch.from_numpy(np.asarray(a).astype(np.float32)).to(device)
 
 
-class _Mat:
+class _Mat(_PackedState):
     """One packed matrix (or a stack of same-format experts) and how to run it."""
 
     def __init__(self, fmt, m, n, codes, scales, lut=None, levels=None):
+        super().__init__()
         self.fmt, self.m, self.n = fmt, m, n
-        self.codes, self.scales, self.lut, self.levels = codes, scales, lut, levels
+        for name, value in (("codes", codes), ("scales", scales), ("lut", lut), ("levels", levels)):
+            self.register_buffer(name, value, persistent=False)
 
-    def __call__(self, x16, **kw):
+    def forward(self, x16, **kw):
+        if not x16.is_cuda and not kw:
+            return F.linear(x16.float(), self._decode())
         if "block_expert" not in kw and x16.shape[0] <= GEMV_MAX_ROWS:
             return self.gemv(x16, out=kw.get("out"))
+        from .triton_kernels import packed_matmul
+
         return packed_matmul(x16, self.codes, self.scales, self.fmt, self.m, self.n, lut=self.lut, levels=self.levels, **kw)
 
     def gemv(self, x, expert_ids=None, x_div=1, out=None, zero_skipped=True):
+        from .gemv import packed_gemv
+
         table = self.levels if self.fmt.startswith("lm") else self.lut
         return packed_gemv(x, self.codes, self.scales, self.fmt, self.m, self.n, table, expert_ids=expert_ids,
                            x_div=x_div, out=out, zero_skipped=zero_skipped)
 
+    def _decode(self):
+        """Decode one attention projection or vocabulary bucket in its rotated basis."""
+        if self.fmt.startswith("lm"):
+            return decode_lm(self.codes, self.scales[0], self.levels, self.m, self.n, int(self.fmt[2:]))
+        return decode_trellis(self.codes[0], self.scales[0], self.lut, self.n, self.fmt)
 
-class FastPackedLinear(nn.Module):
+    def project(self, x, signs_in, signs_out=None):
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _PackedProjection.apply(x, self, signs_in, signs_out)
+        return self._project(x, signs_in, signs_out)
+
+    def _project(self, x, signs_in, signs_out):
+        y = self(rht_in(x, signs_in))
+        return rht_out(y, signs_out) if signs_out is not None else y
+
+
+class _PackedProjection(torch.autograd.Function):
+    """Keep only the compressed base for backward, including when CUDA kernels bypass autograd."""
+
+    @staticmethod
+    def forward(ctx, x, mat, signs_in, signs_out):
+        ctx.mat, ctx.dtype = mat, x.dtype
+        ctx.save_for_backward(signs_in, signs_out)
+        return mat._project(x, signs_in, signs_out)
+
+    @staticmethod
+    def backward(ctx, grad):
+        signs_in, signs_out = ctx.saved_tensors
+        dy = rht_in(grad, signs_out) if signs_out is not None else grad.float()
+        dx = rht_out(dy @ ctx.mat._decode(), signs_in)
+        return dx.to(ctx.dtype), None, None, None
+
+
+class FastPackedLinear(_PackedLinear):
+    """Frozen packed projection with differentiable input and optional trainable (A, scaled B) pairs.
+
+    In an nn.Module, the shared LoRA trainer can wrap this as an nn.Linear. The native
+    inference model owns its own adapter lists instead. CPU decodes one matrix per call.
+    CUDA uses the packed forward kernels and only decodes a matrix to compute input gradients.
+    """
+
     def __init__(self, meta: dict, arrays, luts: dict[str, torch.Tensor], device):
-        super().__init__()
         s, m, n, fmt = meta["safe"], int(meta["m"]), int(meta["n"]), meta["fmt"]
-        self.in_features, self.out_features = n, m
+        super().__init__(m, n, dtype=torch.float32, device=device)
         codes = _t(arrays[f"lin_{s}_codes"], device)
         scales = _t(arrays[f"lin_{s}_scales"], device).reshape(1, m)
         if fmt.startswith("lm"):
             self.mat = _Mat(fmt, m, n, codes, scales, levels=_t(arrays[f"lin_{s}_levels"].astype(np.float32), device))
         else:
             self.mat = _Mat(fmt, m, n, codes.reshape(1, m, -1), scales, lut=luts[fmt])
-        self.signs_in = _signs(arrays[f"lin_{s}_signs_in"], device)
+        self.register_buffer("signs_in", _signs(arrays[f"lin_{s}_signs_in"], device), persistent=False)
         out_key = f"lin_{s}_signs_out"
-        self.signs_out = _signs(arrays[out_key], device) if meta.get("out_rot", out_key in arrays) else None
+        signs_out = _signs(arrays[out_key], device) if meta.get("out_rot", out_key in arrays) else None
+        self.register_buffer("signs_out", signs_out, persistent=False)
+        self.user_loras: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def apply_user_loras(self, x, y):
+        """Both x and y must be in the original, unrotated basis."""
+        for a, b in self.user_loras:
+            y = y + F.linear(F.linear(x.float(), a), b).to(y.dtype)
+        return y
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
-        x2 = rht_in(x.reshape(-1, shape[-1]), self.signs_in)
-        y = self.mat(x2)
-        if self.signs_out is not None:
-            y = rht_out(y, self.signs_out)
-        return y.reshape(*shape[:-1], self.out_features).to(x.dtype)
+        y = self.mat.project(x.reshape(-1, shape[-1]), self.signs_in, self.signs_out)
+        return self.apply_user_loras(x, y.reshape(*shape[:-1], self.out_features).to(x.dtype))
 
 
 class FastPackedLMHead(nn.Module):
@@ -130,7 +181,7 @@ class FastPackedLMHead(nn.Module):
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         x = h.reshape(-1, h.shape[-1])
-        parts = [mat(rht_in(x, s)) for mat, s in zip(self.mats, self.signs)]
+        parts = [mat.project(x, s) for mat, s in zip(self.mats, self.signs)]
         return self.token_order(torch.cat(parts, dim=-1)).reshape(*h.shape[:-1], -1)
 
     def token_order(self, cat):

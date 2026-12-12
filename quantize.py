@@ -197,7 +197,6 @@ def gsq_refine(L, coded, ak, xs, ys, args):
         P.remove_parametrizations(mod, "weight", leave_parametrized=False)
         mod.weight.data = W.to(mod.weight.dtype)
         mod.weight.requires_grad_(False)
-    del softs, opt
     return first, last, kept, moved
 
 

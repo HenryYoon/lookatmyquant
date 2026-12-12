@@ -27,6 +27,8 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..lora import _add_deltas, _factors, _match_adapters
+
 from ..inkling_codec import build_latin_codec_mask, resolve_codec
 
 from .fast_kernels import (
@@ -928,6 +930,7 @@ class PackedLinear:
     """Executes one bit-packed attention linear (`ht*`, `rtr*`, or Lloyd-Max) directly from packed bytes."""
 
     def __init__(self, meta: dict[str, Any], arrays: dict[str, Any], luts: dict[str, mx.array]):
+        self.user_loras = []
         self.fmt = meta["fmt"]
         self.m = int(meta["m"])
         self.n = int(meta["n"])
@@ -963,7 +966,8 @@ class PackedLinear:
             )
         if self.out_rot:
             y = rht_apply_out(y, self.signs_out)
-        return y.reshape(*orig[:-1], self.m)
+        y = y.reshape(*orig[:-1], self.m)
+        return _add_deltas(x, y, self.user_loras) if self.user_loras else y
 
 
 class PackedMoE:
@@ -1960,7 +1964,19 @@ def _msg_1x_compiled(h: mx.array, msg: mx.array, dh: mx.array, dm: mx.array, fm:
     return (hn @ dh.T + mn @ dm.T) @ fm.T
 
 
+_ATTN_PROJECTIONS = {
+    "q_lin": "self_attn.q_proj.linear",
+    "k_lin": "self_attn.k_proj.linear",
+    "v_lin": "self_attn.v_proj.linear",
+    "rel_lin": "self_attn.relative_position_bias.linear",
+    "o_gate": "self_attn.o_proj.gate_proj",
+    "o_lin": "self_attn.o_proj.linear",
+}
+
+
 class PackedDecoderLayer:
+    user_loras = ()  # Layers assembled directly for kernel benchmarks have no adapters.
+
     def __init__(
         self,
         layer_idx: int,
@@ -1989,6 +2005,9 @@ class PackedDecoderLayer:
                 fast_luts = build_fast_luts(overrides, base=fast_luts)
 
         lin_meta = meta["linears"]
+        self.user_loras = {}
+        self.lora_shapes = {attr: (int(lin_meta[key]["m"]), int(lin_meta[key]["n"]))
+                            for attr, key in _ATTN_PROJECTIONS.items()}
         if self._fast:
             def _lin_item(key_name: str) -> dict[str, Any]:
                 lm = lin_meta[key_name]
@@ -2007,13 +2026,7 @@ class PackedDecoderLayer:
                     it["levels"] = arrays[f"lin_{safe}_levels"].astype(np.float32)
                 return it
 
-            qkv_items = [
-                _lin_item("self_attn.q_proj.linear"),
-                _lin_item("self_attn.k_proj.linear"),
-                _lin_item("self_attn.v_proj.linear"),
-                _lin_item("self_attn.relative_position_bias.linear"),
-                _lin_item("self_attn.o_proj.gate_proj"),
-            ]
+            qkv_items = [_lin_item(key) for attr, key in _ATTN_PROJECTIONS.items() if attr != "o_lin"]
             self.qkv_stage = DenseStage(qkv_items, 2304, fast_luts)
             self.q_only_stage = (
                 DenseStage([qkv_items[0]], 2304, fast_luts)
@@ -2022,16 +2035,12 @@ class PackedDecoderLayer:
             )
             self.qkv_out_rots = [it.get("signs_out") if it["out_rot"] else None for it in qkv_items]
             self.has_qkv_out_rot = any(r is not None for r in self.qkv_out_rots[:4])
-            o_item = _lin_item("self_attn.o_proj.linear")
+            o_item = _lin_item(_ATTN_PROJECTIONS["o_lin"])
             self.o_stage = DenseStage([o_item], 3072, fast_luts)
             self.o_out_rot = o_item.get("signs_out") if o_item["out_rot"] else None
         else:
-            self.q_lin = PackedLinear(lin_meta["self_attn.q_proj.linear"], arrays, luts)
-            self.k_lin = PackedLinear(lin_meta["self_attn.k_proj.linear"], arrays, luts)
-            self.v_lin = PackedLinear(lin_meta["self_attn.v_proj.linear"], arrays, luts)
-            self.o_lin = PackedLinear(lin_meta["self_attn.o_proj.linear"], arrays, luts)
-            self.o_gate = PackedLinear(lin_meta["self_attn.o_proj.gate_proj"], arrays, luts)
-            self.rel_lin = PackedLinear(lin_meta["self_attn.relative_position_bias.linear"], arrays, luts)
+            for attr, key in _ATTN_PROJECTIONS.items():
+                setattr(self, attr, PackedLinear(lin_meta[key], arrays, luts))
 
         # Native steering weights
         self.attn_in_q = st[p + "attention_input.query"].astype(mx.float32) if (p + "attention_input.query") in st else None
@@ -2136,6 +2145,8 @@ class PackedDecoderLayer:
             q_raw = self.qkv_stage.matmul_rotated_f16(mx.broadcast_to(x_rot, (5, 1, 2304)), 1)[:, 0:3072]
         if self.qkv_out_rots[0] is not None:
             q_raw = rht_out_3072_fast(q_raw, self.qkv_out_rots[0]) if q_raw.shape[-1] == 3072 else rht_apply_out(q_raw, self.qkv_out_rots[0])
+        if "q_lin" in self.user_loras:
+            q_raw = _add_deltas(q_in, q_raw, self.user_loras["q_lin"])
         rel_zero = mx.zeros((1, 384), dtype=mx.float32)
         q, _ = q_rel_clip_fused(
             q_raw, self.q_scale, rel_zero, self.rel_scale,
@@ -2200,7 +2211,10 @@ class PackedDecoderLayer:
             x_rot5 = rht_in_2304_fast(qkv_in, self.qkv_stage.signs_in, n_signs=5, T=T, split_qkv=True, out_dtype=mx.float16, transpose_for_sg8=use_qkv_sg8)
 
         # 2. Fused 5-matrix QKV + Rel + O_Gate stage (1 launch!)
-        use_split_parts = (T > 8) and not (self.is_sliding and not self.has_qkv_out_rot)
+        # Sliding prep consumes a single unsplit buffer. Adapted projections must
+        # first return to the original basis, before clipping or convolution.
+        fused_sliding = self.is_sliding and not self.has_qkv_out_rot and not self.user_loras
+        use_split_parts = (T > 8) and not fused_sliding
         if use_split_parts:
             q_raw, k_raw, v_raw, rel_raw, o_gate_raw = self.qkv_stage.matmul_rotated_f16_parts(x_rot5, T, W_cached=qkv_w_cached)
             y_qkv = None
@@ -2217,11 +2231,13 @@ class PackedDecoderLayer:
             o_gate_raw = y_qkv[:, 5504:8576]
         if self.qkv_out_rots[4] is not None:
             o_gate_raw = rht_out_3072_fast(o_gate_raw, self.qkv_out_rots[4]) if o_gate_raw.shape[-1] == 3072 else rht_apply_out(o_gate_raw, self.qkv_out_rots[4])
+        if "o_gate" in self.user_loras:
+            o_gate_raw = _add_deltas(q_in, o_gate_raw, self.user_loras["o_gate"])
 
         # 3. Fused Q/Rel clip (+log_scale) + K/V conv/norm + unified FP16 KV append
         kp = cache.get_conv_prev(cache_slot, 0, 1024)
         vp = cache.get_conv_prev(cache_slot, 1, 1024)
-        if self.is_sliding and not self.has_qkv_out_rot:
+        if fused_sliding:
             q, rel_st, kv_f16, new_kp, new_vp = qkv_rel_prep_sliding_fused(
                 y_qkv, self.q_scale, self.rel_scale,
                 kp, self.k_conv_w, vp, self.v_conv_w,
@@ -2244,6 +2260,13 @@ class PackedDecoderLayer:
                 v_raw = rht_out_1024_fast(v_raw, self.qkv_out_rots[2]) if v_raw.shape[-1] == 1024 else rht_apply_out(v_raw, self.qkv_out_rots[2])
             if self.qkv_out_rots[3] is not None:
                 rel_raw = rht_out_384_fast(rel_raw, self.qkv_out_rots[3]) if rel_raw.shape[-1] == 384 else rht_apply_out(rel_raw, self.qkv_out_rots[3])
+            if self.user_loras:
+                if self.is_sliding:
+                    k_in, v_in = (q_in, q_in) if messages is None else (qkv_in[1], qkv_in[2])
+                q_raw = _add_deltas(q_in, q_raw, self.user_loras.get("q_lin", ()))
+                k_raw = _add_deltas(k_in, k_raw, self.user_loras.get("k_lin", ()))
+                v_raw = _add_deltas(v_in, v_raw, self.user_loras.get("v_lin", ()))
+                rel_raw = _add_deltas(q_in, rel_raw, self.user_loras.get("rel_lin", ()))
             q, rel_st = q_rel_clip_fused(
                 q_raw, self.q_scale, rel_raw, self.rel_scale,
                 q_pos0, T, self.is_sliding,
@@ -2326,6 +2349,9 @@ class PackedDecoderLayer:
         o_out = self.o_stage.matmul_rotated_f16(o_rot, T, W_cached=o_w_cached)
         if self.o_out_rot is not None:
             o_out = rht_out_2304_1d_fast(o_out, self.o_out_rot) if o_out.shape[-1] == 2304 else rht_apply_out(o_out, self.o_out_rot)
+        if "o_lin" in self.user_loras:
+            o_in = attn_out.reshape(T, -1) * mx.sigmoid(o_gate_raw)
+            o_out = _add_deltas(o_in, o_out, self.user_loras["o_lin"])
         pa_prev = cache.get_conv_prev(cache_slot, 2, 2304)
         if self.is_block_boundary:
             h_post, new_pa = short_conv4_res_fused(pa_prev, o_out, self.post_attn_conv_w, T, 2304, residual=None, tree_lag=tree_lag)
@@ -2520,6 +2546,30 @@ class Inkling2LoopPackedMLX:
         self._active_router_mode: str = "he"
         if self.split is not None and self.split.dual_routers is not None and self.split.router_mode_override == "effort0":
             self.set_router_mode("effort0")
+
+    def clear_adapters(self):
+        for layer in self.layers:
+            layer.user_loras.clear()
+            if not layer._fast:
+                for attr in _ATTN_PROJECTIONS:
+                    getattr(layer, attr).user_loras = []
+
+    def attach_adapter(self, loaded_adapters):
+        targets = {f"layers.{i}.{key}": (layer, attr) for i, layer in enumerate(self.layers)
+                   for attr, key in _ATTN_PROJECTIONS.items()}
+        grouped, stats = _match_adapters(loaded_adapters, {
+            name: layer.lora_shapes[attr] for name, (layer, attr) in targets.items()
+        })
+        self.clear_adapters()
+        for name, entries in grouped.items():
+            layer, attr = targets[name]
+            factors = _factors([e for e in entries if e[2] and np.any(e[1])])
+            if factors:
+                if layer._fast:
+                    layer.user_loras[attr] = factors
+                else:
+                    getattr(layer, attr).user_loras = factors
+        return stats
 
     def set_router_mode(self, mode: str) -> None:
         """Swap active split MoE routers in place (`"he"` vs `"effort0"`) with zero extra resident RAM."""
@@ -2886,6 +2936,12 @@ class Inkling2MLXModel:
         self.inner = inner
         self.cfg = inner.cfg
         self.layers = inner.layers
+
+    def attach_adapter(self, loaded_adapters):
+        return self.inner.attach_adapter(loaded_adapters)
+
+    def clear_adapters(self):
+        self.inner.clear_adapters()
 
     def make_cache(self) -> list[Inkling2Cache]:
         return [self.inner.make_cache()]

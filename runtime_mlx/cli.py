@@ -11,14 +11,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import re
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from functools import partial
 
 from runtime_cuda.cli import (
-    add_benchmark_command, add_drafter_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs, validate_draft_args,
+    add_benchmark_command, add_drafter_args, add_lora_args, add_qwen4_args, add_vision_args,
+    cuda_open_kwargs, qwen4_load_kwargs, validate_draft_args, validate_lora_args,
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
@@ -32,6 +34,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
     parser.add_argument("--seed", type=int, help="random seed for Qwen4 or CUDA sampling")
     add_drafter_args(parser)
+    add_lora_args(parser)
     parser.add_argument(
         "--mode",
         choices=("linear", "chat-fork", "copy-wide", "autodyn16", "autospec", "dense"),
@@ -56,7 +59,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         default=1.0,
         help="nucleus sampling probability when --temp > 0",
     )
-    parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
+    parser.add_argument("--top-k", type=int, default=0, help="sampling vocabulary limit (0 uses all tokens)")
     parser.add_argument(
         "--prefill-chunk", type=int,
         help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
@@ -127,6 +130,8 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         full_vocab=args.full_vocab,
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
+        adapter=getattr(args, "adapter", None),
+        adapter_q8=getattr(args, "adapter_q8", False),
         **qwen4_load_kwargs(args),
     )
 
@@ -204,18 +209,7 @@ def _cuda_session(args: argparse.Namespace):
     from tokenizers.decoders import DecodeStream
     from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
 
-    open_kw: dict = {
-        "device": args.device,
-        "engine": args.engine or "auto",
-        "revision": args.revision,
-        "drafter": args.drafter,
-    }
-    if getattr(args, "codec", "full") != "full":
-        open_kw["codec"] = args.codec
-    if getattr(args, "global_kv", None) is not None:
-        open_kw["global_kv"] = args.global_kv
-    open_kw.update(qwen4_load_kwargs(args))
-    with open_model(args.model, **open_kw) as (model, tokenizer):
+    with open_model(args.model, **cuda_open_kwargs(args)) as (model, tokenizer):
         engine = getattr(model, "engine", None)
         if engine == "qwen4":
             if args.engine not in (None, "auto") or args.codec != "full":
@@ -401,6 +395,118 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_lora_train(args: argparse.Namespace) -> int:
+    targets = None
+    if args.targets is not None:
+        targets = [name.strip() for name in args.targets.split(",")]
+        if not all(targets):
+            raise ValueError("--targets needs comma-separated module suffixes")
+
+    device_kwargs = {}
+    if args.device == "mlx":
+        from .lora import train_lora_mlx as train
+    elif args.device == "cpu" or re.fullmatch(r"cuda(?::[0-9]+)?", args.device):
+        from runtime_cuda.lora import train_lora_torch as train
+
+        device_kwargs["device"] = args.device
+    else:
+        raise ValueError("--device must be mlx, cuda, cuda:N, or cpu")
+
+    # Both trainers print progress. Keep stdout machine-readable for --json.
+    with redirect_stdout(sys.stderr if args.json else sys.stdout):
+        summary = train(
+            args.model, args.data, args.output,
+            rank=args.rank, alpha=args.alpha, dropout=args.dropout, use_rslora=args.rslora,
+            target_modules=targets, num_layers=args.num_layers, steps=args.steps, epochs=args.epochs,
+            lr=args.lr, weight_decay=args.weight_decay, batch_size=args.batch_size, grad_accum=args.grad_accum,
+            max_seq_len=args.max_seq_len, warmup_steps=args.warmup_steps, grad_checkpoint=args.grad_checkpoint,
+            mask_prompt=args.mask_prompt, save_format=args.format, dtype=args.dtype, resume=args.resume,
+            seed=args.seed, log_every=args.log_every, verify=not args.no_verify, **device_kwargs,
+        )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        steps = summary["steps"]
+        print(f"Saved {summary['save_format']} adapter to {summary['output_dir']} after {steps} "
+              f"{'step' if steps == 1 else 'steps'} "
+              f"(loss {summary['initial_loss']:.6f} → {summary['final_loss']:.6f})")
+    return 0
+
+
+def _cmd_lora_convert(args: argparse.Namespace) -> int:
+    from .lora_io import convert_adapter
+
+    print(convert_adapter(args.src, args.dst, to_format=args.to, dtype=args.dtype, base_model=args.base_model))
+    return 0
+
+
+def _cmd_lora_info(args: argparse.Namespace) -> int:
+    from .lora_io import inspect_adapter
+
+    info = inspect_adapter(args.adapter)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        count = info["num_matrices"]
+        targets = ", ".join(info["target_suffixes"])
+        ranks = ", ".join(map(str, info["ranks"]))
+        print(f"{info['source']} ({info['format']}, {info['bytes_on_disk']:,} bytes)")
+        print(f"{count:,} {'matrix' if count == 1 else 'matrices'} ({targets}), "
+              f"{info['total_params']:,} parameters, {'rank' if len(info['ranks']) == 1 else 'ranks'} {ranks}")
+    return 0
+
+
+def _add_lora_command(sub) -> None:
+    group = sub.add_parser("lora", help="train, convert, or inspect LoRA adapters")
+    commands = group.add_subparsers(dest="lora_command", required=True)
+    formats = ("peft", "mlx")
+    dtypes = ("bfloat16", "float16", "float32")
+    default_device = "mlx" if sys.platform == "darwin" and platform.machine() == "arm64" else "cuda"
+    train = commands.add_parser("train", help="train an adapter on a frozen packed model")
+    train.add_argument("model", help="local model directory or Hugging Face repo ID")
+    train.add_argument("--data", required=True, help="path to the training data")
+    train.add_argument("--output", required=True, help="directory for the trained adapter")
+    train.add_argument("--device", default=default_device, help="mlx, cuda, cuda:N, or cpu (default %(default)s)")
+    train.add_argument("--rank", "-r", type=int, default=16)
+    train.add_argument("--alpha", type=float, default=32.0)
+    train.add_argument("--dropout", type=float, default=0.0)
+    train.add_argument("--rslora", action="store_true", help="use rank-stabilized LoRA scaling")
+    train.add_argument("--targets", help="comma-separated module suffixes such as q_proj,v_proj "
+                       "(default all attention, feed-forward and shared expert projections)")
+    train.add_argument("--num-layers", type=int, default=-1, help="train the last N layers (-1 for all)")
+    train.add_argument("--steps", type=int, help="number of optimizer updates, overrides --epochs")
+    train.add_argument("--epochs", type=int, default=1)
+    train.add_argument("--lr", type=float, default=2e-4, help="learning rate")
+    train.add_argument("--weight-decay", type=float, default=0.0)
+    train.add_argument("--batch-size", type=int, default=1)
+    train.add_argument("--grad-accum", type=int, default=4, help="batches per optimizer update")
+    train.add_argument("--max-seq-len", type=int, default=1024, help="maximum tokens per example")
+    train.add_argument("--warmup-steps", type=int, default=10)
+    train.add_argument("--grad-checkpoint", action="store_true", help="recompute activations to save memory")
+    train.add_argument("--mask-prompt", action="store_true", help="train only on assistant or completion tokens")
+    train.add_argument("--format", choices=formats, default="peft")
+    train.add_argument("--dtype", choices=dtypes, default="bfloat16")
+    train.add_argument("--resume", help="start from an existing adapter")
+    train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--log-every", type=int, default=10, help="steps between progress reports")
+    train.add_argument("--no-verify", action="store_true", help="skip checksum verification")
+    train.add_argument("--json", action="store_true", help="emit a JSON training summary")
+    train.set_defaults(func=_cmd_lora_train)
+
+    convert = commands.add_parser("convert", help="convert an adapter between PEFT and mlx-lm formats")
+    convert.add_argument("src", help="adapter path or Hugging Face repo ID")
+    convert.add_argument("dst", help="output directory")
+    convert.add_argument("--to", required=True, choices=formats)
+    convert.add_argument("--dtype", choices=dtypes)
+    convert.add_argument("--base-model", help="base model name or path for PEFT metadata")
+    convert.set_defaults(func=_cmd_lora_convert)
+
+    info = commands.add_parser("info", help="show adapter format, ranks, size, and targets")
+    info.add_argument("adapter", help="adapter path or Hugging Face repo ID")
+    info.add_argument("--json", action="store_true", help="include adapter configuration in JSON")
+    info.set_defaults(func=_cmd_lora_info)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="lamq",
@@ -439,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_info.add_argument("model", help="local model directory or Hugging Face repo ID")
     p_info.set_defaults(func=_cmd_info)
+    _add_lora_command(sub)
 
     p_audit = sub.add_parser(
         "audit",
@@ -467,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .server import add_serve_args, serve
 
-    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini and Qwen4 models)")
+    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server for packed models")
     add_serve_args(p_serve)
     p_serve.set_defaults(func=serve)
 
@@ -478,6 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     try:
         validate_draft_args(args)
+        validate_lora_args(args)
     except ValueError as exc:
         parser.error(str(exc))
     if not 0 <= args.top_p <= 1 or args.top_k < 0:

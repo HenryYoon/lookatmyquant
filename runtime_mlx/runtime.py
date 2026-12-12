@@ -182,6 +182,20 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     return info
 
 
+def _with_adapter(pair, adapter, adapter_q8):
+    if adapter is not None:
+        model, _ = pair
+        try:
+            from .lora import attach_adapter
+
+            attach_adapter(model, adapter, quantize_q8=adapter_q8)
+        except BaseException:
+            if hasattr(model, "close"):
+                model.close()
+            raise
+    return pair
+
+
 def load(
     path_or_repo: str | Path,
     *,
@@ -194,6 +208,8 @@ def load(
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
+    adapter: str | Path | Sequence[str | Path] | None = None,
+    adapter_q8: bool = False,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
@@ -205,47 +221,92 @@ def load(
     if fmt == "opgraph-packed-1":
         from . import fast_q35
 
-        return fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
-
-    if fmt == "inkling2-packed":
+        pair = fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
+    elif fmt == "inkling2-packed":
         from .inkling import load_inkling
 
-        return load_inkling(directory, codec=codec, global_kv_mode=global_kv)
-
-    if fmt == "turbo4-packed-1":
+        pair = load_inkling(directory, codec=codec, global_kv_mode=global_kv)
+    elif fmt == "turbo4-packed-1":
         from .turbo4 import load_turbo4
 
-        return load_turbo4(directory, verify=verify)
-
-    if fmt == "qwen4-packed-1":
+        pair = load_turbo4(directory, verify=verify)
+    elif fmt == "qwen4-packed-1":
         from .qwen4 import load_qwen4
 
-        return load_qwen4(
+        pair = load_qwen4(
             directory,
             kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
             router_mode=router_mode,
             ple_ram_mb=float(ple_ram_mb or 0.0),
             ple_table=ple_table,
         )
+    else:
+        from . import model as lamq_model
 
-    from . import model as lamq_model
+        pair = lamq_model.load(directory)
+        # Gemma's fused decoder bypasses the projections replaced by LoRA.
+        if fastpath and adapter is None:
+            model, _ = pair
+            tm = getattr(getattr(model, "language_model", model), "model", None)
+            layers = getattr(tm, "layers", None)
+            if layers and hasattr(layers[0], "per_layer_input_gate"):
+                from . import fastpath as lamq_fastpath
 
-    model, tokenizer = lamq_model.load(directory)
-    if fastpath:
-        tm = (
-            model.language_model.model
-            if hasattr(model, "language_model")
-            else getattr(model, "model", None)
-        )
-        layers = getattr(tm, "layers", None)
-        if layers and hasattr(layers[0], "per_layer_input_gate"):
-            from . import fastpath as lamq_fastpath
-
-            lamq_fastpath.install(model)
-    return model, tokenizer
+                lamq_fastpath.install(model)
+    if fmt in ("lamq", "opgraph-packed-1"):
+        # mlx-lm's standalone tokenizer loader misses extra end-of-turn IDs in the pack.
+        tokenizer = pair[1]
+        if hasattr(tokenizer, "eos_token_ids"):
+            tokenizer.eos_token_ids = _eos_ids(tokenizer, directory)
+    return _with_adapter(pair, adapter, adapter_q8)
 
 
-def _eos_ids(tokenizer) -> set[int]:
+def _sync_drafter_adapters(block):
+    """Keep opgraph's block verifier on the same projections as single-token decoding."""
+    import mlx.core as mx
+
+    from .block_q35 import BlockStage
+
+    class AdapterStage(BlockStage):
+        def __call__(self, x, T, stride=None, off0=0, off1=None):
+            y = super().__call__(x, T, stride, off0, off1)
+            if self.s._lora_pair is None:
+                return y
+            # The down projection reads two slices of the fused gate/up output.
+            rows = x.reshape(T, stride or self.n)
+            up = None if off1 is None else rows[:, off1:off1 + self.n]
+            return self.s.correct(rows[:, off0:off0 + self.n], y, up)
+
+    def gate_weight(layer):
+        if not hasattr(layer, "_factors"):
+            return layer.weight
+        weight = layer.linear.weight
+        for a, b, scale in layer._factors:
+            weight = weight + scale * (b.T @ a.T)
+        return weight
+
+    # Attention uses stage.block, while the verifier calls its saved stages directly.
+    replacements = {}
+    for i, stage in enumerate(block.stages):
+        if type(stage) is BlockStage and stage.s._lora_pair is not None:
+            updated = AdapterStage(stage.s)
+            stage.s.block = block.stages[i] = replacements[stage] = updated
+    if replacements and hasattr(block, "_copy_wide_geometry"):
+        del block._copy_wide_geometry
+    for rec in block.recs:
+        for key in ("m_in", "m_down", "s_in", "s_out"):
+            if rec.get(key) in replacements:
+                rec[key] = replacements[rec[key]]
+        if rec["linear"]:
+            # Dense delta gates are cached as a single matrix in the verifier.
+            gates = rec["g"].w_ab
+            if not rec["g"].ok:
+                m = rec["m"]
+                gates = mx.concatenate([gate_weight(m.in_proj_a), gate_weight(m.in_proj_b)])
+            rec["w_ab"] = gates.reshape(-1)
+
+
+def _eos_ids(tokenizer, directory: Path | None = None) -> set[int]:
     out: set[int] = set()
     ids = getattr(tokenizer, "eos_token_ids", None)
     if isinstance(ids, int):
@@ -257,6 +318,13 @@ def _eos_ids(tokenizer) -> set[int]:
         out.add(int(single))
     elif single:
         out.update(int(x) for x in single)
+    if directory is not None:
+        for name in ("config.json", "generation_config.json"):
+            path = directory / name
+            if path.is_file():
+                config = json.loads(path.read_text())
+                ids = config.get("text_config", config).get("eos_token_id")
+                out.update([ids] if isinstance(ids, int) else ids or [])
     return out
 
 
@@ -412,6 +480,8 @@ class Runtime:
         ple_table: str | Path | None = None,
         vision: str | Path | None = None,
         vision_mode: str = "auto",
+        adapter: str | Path | Sequence[str | Path] | None = None,
+        adapter_q8: bool = False,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
@@ -428,7 +498,8 @@ class Runtime:
             if drafter is False:
                 drafter = "none"
             mtp_var = str(drafter) if drafter is not None else "auto"
-            m, tok = load_turbo4(model_path, verify=verify, mtp_variant=mtp_var)
+            pair = load_turbo4(model_path, verify=verify, mtp_variant=mtp_var)
+            m, tok = _with_adapter(pair, adapter, adapter_q8)
             return cls(
                 m,
                 tok,
@@ -437,16 +508,31 @@ class Runtime:
                 format_name=fmt,
             )
 
-        if fmt == "qwen4-packed-1":
-            from .qwen4 import load_qwen4, load_qwen4_drafter_mlx
-
-            m, tok = load_qwen4(
-                model_path,
-                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
-                router_mode=router_mode,
-                ple_ram_mb=float(ple_ram_mb or 0.0),
-                ple_table=ple_table,
+        if fmt != "qwen4-packed-1" and drafter in (False, "none"):
+            drafter = None
+        if drafter is not None and fmt not in ("opgraph-packed-1", "inkling2-packed", "qwen4-packed-1"):
+            raise ValueError(
+                f"speculative drafting requires an opgraph-packed-1, inkling2-packed, or qwen4-packed-1 model, got {fmt}"
             )
+        # Build the opgraph verifier from the unmodified gates before attaching adapters.
+        build_block = fmt == "opgraph-packed-1" and drafter is not None
+        m, tok = load(
+            model_path,
+            verify=verify,
+            kind=kind,
+            fuse=fuse,
+            fastpath=fastpath,
+            codec=codec,
+            global_kv=global_kv,
+            router_mode=router_mode,
+            ple_ram_mb=ple_ram_mb,
+            ple_table=ple_table,
+            adapter=None if build_block else adapter,
+            adapter_q8=adapter_q8,
+        )
+        if fmt == "qwen4-packed-1":
+            from .qwen4 import load_qwen4_drafter_mlx
+
             try:
                 source = qwen4_drafter_source(drafter, m)
                 draft, drafter_path = load_qwen4_companion(m, source, resolve_path, load_qwen4_drafter_mlx,
@@ -465,28 +551,13 @@ class Runtime:
                 vision_mode=vision_mode,
             )
 
-        if drafter is False or drafter == "none":
-            drafter = None
         if drafter is None:
-            m, tok = load(
-                model_path,
-                verify=verify,
-                kind=kind,
-                fuse=fuse,
-                fastpath=fastpath,
-                codec=codec,
-                global_kv=global_kv,
-                router_mode=router_mode,
-                ple_ram_mb=ple_ram_mb,
-                ple_table=ple_table,
-            )
             return cls(m, tok, model_path=model_path, format_name=fmt, vision=vision, vision_mode=vision_mode)
 
+        drafter_path = resolve_path(drafter)
         if fmt == "inkling2-packed":
-            from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
+            from .inkling import DSparkDrafterMLX, resolve_drafter_files
 
-            drafter_path = resolve_path(drafter)
-            m, tok = load_inkling(model_path, codec=codec, global_kv_mode=global_kv)
             w_path, cfg_path = resolve_drafter_files(
                 drafter_path, fallback_config=model_path / "config.json"
             )
@@ -500,17 +571,10 @@ class Runtime:
                 format_name=fmt,
             )
 
-
-        if fmt != "opgraph-packed-1":
-            raise ValueError(
-                f"speculative drafting requires an opgraph-packed-1, inkling2-packed, or qwen4-packed-1 model, got {fmt}"
-            )
         import mlx.core as mx
 
-        from . import block_q35, draft_vocab_q35, drafter_q35, fast_q35
+        from . import block_q35, draft_vocab_q35, drafter_q35
 
-        drafter_path = resolve_path(drafter)
-        m, tok = fast_q35.load(model_path, kind=kind, verify=verify, fuse=fuse)
         blk = block_q35.Block(m, tap_layers=drafter_q35.drafter_taps(drafter_path))
         dtype = (
             getattr(mx, drafter_dtype)
@@ -527,7 +591,7 @@ class Runtime:
         )
         if not full_vocab and draft.path is not True:
             draft.proposal_head = draft_vocab_q35.qwen_prefix(blk, tok)
-        return cls(
+        rt = cls(
             m,
             tok,
             block=blk,
@@ -536,6 +600,28 @@ class Runtime:
             drafter_path=drafter_path,
             format_name=fmt,
         )
+        if adapter is not None:
+            rt.attach_adapter(adapter, quantize_q8=adapter_q8)
+        return rt
+
+    def attach_adapter(
+        self, adapter: str | Path | Sequence[str | Path], *, quantize_q8: bool = False
+    ) -> dict[str, Any]:
+        """Replace the active adapter stack without reloading the model."""
+        from .lora import attach_adapter
+
+        stats = attach_adapter(self.model, adapter, quantize_q8=quantize_q8)
+        if self.block is not None:
+            _sync_drafter_adapters(self.block)
+        return stats
+
+    def detach_adapters(self) -> None:
+        """Restore the original model projections."""
+        from .lora import detach_adapters
+
+        detach_adapters(self.model)
+        if self.block is not None:
+            _sync_drafter_adapters(self.block)
 
     def encode_prompt(
         self,
@@ -596,328 +682,136 @@ class Runtime:
         if images and self.vision is None:
             raise ValueError("Image input requires a Qwen4 packed text model")
 
-        eos = _eos_ids(self.tokenizer)
+        first_token_in_prefill = self.format in ("qwen4-packed-1", "turbo4-packed-1")
+        eos = _eos_ids(self.tokenizer, self.model_path if first_token_in_prefill else None)
+        native_stream = self.format in ("qwen4-packed-1", "turbo4-packed-1", "inkling2-packed")
+        drafting = use_drafter and self.drafter is not None and temp == 0.0
+        if not native_stream and not drafting:
+            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk):
+                tid = int(resp.token)
+                token_ids = [] if (resp.finish_reason == "stop" and tid in eos) else [tid]
+                yield Chunk(
+                    text=resp.text,
+                    token_ids=token_ids,
+                    finish_reason=resp.finish_reason,
+                    prompt_tokens=resp.prompt_tokens,
+                    generation_tokens=resp.generation_tokens,
+                    prompt_tps=resp.prompt_tps,
+                    generation_tps=resp.generation_tps,
+                )
+            return
+
+        visual = {}
+        vision_s = 0.0
+        if images:
+            before_vision = time.perf_counter()
+            context = self.model.config.max_position_embeddings
+            prepared = self.vision.prepare(ids, images, max_length=context - max_tokens + 1)
+            ids = prepared.ids
+            visual = self.vision.encode(prepared)
+            del prepared
+            vision_s = time.perf_counter() - before_vision
+
+        decoder = _IncrementalDecoder(self.tokenizer)
+        stats: dict[str, Any] = {}
+        emitted_total = 0
+        stopped = False
+        t_start = time.perf_counter()
+        gen = self._token_batches(
+            ids, max_tokens=max_tokens, eos_ids=eos, temp=temp, top_p=top_p, top_k=top_k, seed=seed,
+            use_drafter=use_drafter, draft_steps=draft_steps, mode=mode, block_size=block_size,
+            adaptive=adaptive, max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk,
+            stats_out=stats, visual=visual,
+        )
+        del visual
+        if images:
+            stats["vision_stats"] = self.vision_stats
+        try:
+            for raw_chunk in gen:
+                kept: list[int] = []
+                for tid in raw_chunk:
+                    tid = int(tid)
+                    if tid in eos:
+                        stopped = True
+                        break
+                    kept.append(tid)
+                emitted_total += len(kept)
+                text = decoder.push(kept)
+                if kept or text:
+                    yield Chunk(text=text, token_ids=kept, prompt_tokens=len(ids), generation_tokens=emitted_total)
+                if stopped:
+                    break
+        finally:
+            gen.close()
+        tail = decoder.finalize()
+        prompt_s = float(stats.get("prompt_s", 0.0))
+        if first_token_in_prefill:
+            decode_tokens = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
+        else:
+            prompt_s += float(stats.get("drafter_prompt_s", 0.0))
+            decode_tokens = stats.get("tokens", emitted_total)
+        rounds_s = float(stats.get("rounds_s", 0.0))
+        if rounds_s <= 0.0:
+            rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+        prompt_s += vision_s
+        yield Chunk(
+            text=tail,
+            finish_reason="stop" if stopped else "length",
+            prompt_tokens=len(ids),
+            generation_tokens=emitted_total,
+            prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
+            generation_tps=decode_tokens / rounds_s if decode_tokens > 0 else 0.0,
+            tokens_per_check=stats.get("tokens_per_check"),
+            stats=stats,
+        )
+
+    def _mlx_generate(self, ids, max_tokens, temp, top_p, prefill_chunk):
+        from mlx_lm import stream_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        options = {}
+        if prefill_chunk is not None and prefill_chunk >= 0:
+            options["prefill_step_size"] = prefill_chunk or len(ids)
+        return stream_generate(self.model, self.tokenizer, ids, max_tokens=max_tokens,
+                               sampler=make_sampler(temp=temp, top_p=top_p), **options)
+
+    def _token_batches(
+        self, ids, *, max_tokens, temp, top_p, eos_ids, stats_out, prefill_chunk=None,
+        top_k=0, seed=None, use_drafter=True, draft_steps=None, mode="linear", block_size=8,
+        adaptive=True, max_thinking_tokens=None, visual=None,
+    ) -> Iterator[list[int]]:
+        """Raw IDs, including stop tokens, for streaming, serving and benchmarking."""
+        common = dict(max_tokens=max_tokens, temp=temp, top_p=top_p, eos_ids=eos_ids, stats_out=stats_out)
+        drafter = self.drafter if use_drafter else None
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4
 
-            cfg_eos = None
-            if self.model_path is not None and (self.model_path / "config.json").exists():
-                cfg_json = json.loads((self.model_path / "config.json").read_text())
-                cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
-            if isinstance(cfg_eos, int):
-                eos = set(eos) | {cfg_eos}
-            elif isinstance(cfg_eos, list):
-                eos = set(eos) | {int(x) for x in cfg_eos}
-
-            decoder = _IncrementalDecoder(self.tokenizer)
-            stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
-            t_start = time.perf_counter()
-            gen_t4 = stream_turbo4(
-                self.model,
-                ids,
-                max_tokens=max_tokens,
-                eos_ids=eos,
-                mode=mode,
-                use_drafter=use_drafter and adaptive,
-                temp=temp,
-                top_p=top_p,
-                stats_out=stats,
-            )
-            try:
-                for raw_chunk in gen_t4:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_t4.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0))
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
-            )
-            return
-
+            return stream_turbo4(self.model, ids, mode=mode, use_drafter=use_drafter and adaptive, **common)
         if self.format == "qwen4-packed-1":
             from .qwen4 import stream_qwen4
 
-            visual = {}
-            vision_s = 0.0
-            if images:
-                before_vision = time.perf_counter()
-                context = self.model.config.max_position_embeddings
-                prepared = self.vision.prepare(ids, images, max_length=context - max_tokens + 1)
-                ids = prepared.ids
-                visual = self.vision.encode(prepared)
-                del prepared
-                vision_s = time.perf_counter() - before_vision
-            if self.model_path is not None:
-                for fname in ("config.json", "generation_config.json"):
-                    fpath = self.model_path / fname
-                    if fpath.exists():
-                        cfg_json = json.loads(fpath.read_text())
-                        cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
-                        if isinstance(cfg_eos, int):
-                            eos = set(eos) | {cfg_eos}
-                        elif isinstance(cfg_eos, list):
-                            eos = set(eos) | {int(x) for x in cfg_eos}
-
-            decoder = _IncrementalDecoder(self.tokenizer)
-            stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
-            t_start = time.perf_counter()
-            gen_q4 = stream_qwen4(
-                self.model,
-                ids,
-                max_tokens=max_tokens,
-                temp=temp,
-                top_p=top_p,
-                eos_ids=eos,
-                drafter=self.drafter if use_drafter else None,
-                top_k=top_k, seed=seed,
-                draft_steps=draft_steps,
-                stats_out=stats,
-                prefill_chunk=prefill_chunk,
-                **visual,
-            )
-            del visual
-            if images:
-                stats["vision_stats"] = self.vision_stats
-            try:
-                for raw_chunk in gen_q4:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_q4.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0))
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            prompt_s += vision_s
-            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
-            )
-            return
-
+            return stream_qwen4(self.model, ids, top_k=top_k, seed=seed, drafter=drafter, draft_steps=draft_steps,
+                                prefill_chunk=prefill_chunk, **common, **(visual or {}))
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
-            decoder = _IncrementalDecoder(self.tokenizer)
-            stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
-            t_start = time.perf_counter()
-            if use_drafter and self.drafter is not None and temp >= 0.0:
-                gen = stream_dspark(
-                    self.model,
-                    self.drafter,
-                    ids,
-                    max_tokens=max_tokens,
-                    eos_ids=eos,
-                    adaptive=adaptive,
-                    temp=temp,
-                    top_p=top_p,
-                    max_thinking_tokens=max_thinking_tokens,
-                    stats_out=stats,
-                    prefill_chunk=prefill_chunk,
-                )
-            else:
-                gen = stream_serial(
-                    self.model,
-                    ids,
-                    max_tokens=max_tokens,
-                    eos_ids=eos,
-                    temp=temp,
-                    top_p=top_p,
-                    max_thinking_tokens=max_thinking_tokens,
-                    stats_out=stats,
-                    prefill_chunk=prefill_chunk,
-                )
-            try:
-                for raw_chunk in gen:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0)) + float(
-                stats.get("drafter_prompt_s", 0.0)
-            )
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=stats.get("tokens", emitted_total) / rounds_s
-                if rounds_s > 0
-                else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
-            )
-            return
+            common.update(max_thinking_tokens=max_thinking_tokens, prefill_chunk=prefill_chunk)
+            if drafter is not None and temp >= 0:
+                return stream_dspark(self.model, drafter, ids, adaptive=adaptive, **common)
+            return stream_serial(self.model, ids, **common)
+        if drafter is not None and temp == 0:
+            from .drafter_q35 import stream
 
-        if use_drafter and self.drafter is not None and temp == 0.0:
-            from . import drafter_q35
+            return stream(self.model, self.block, drafter, ids, max_tokens, size=block_size, eos=eos_ids,
+                          mode=mode, adaptive=adaptive, stats_out=stats_out)
 
-            decoder = _IncrementalDecoder(self.tokenizer)
-            stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
-            t_start = time.perf_counter()
-            gen_q35 = drafter_q35.stream(
-                self.model,
-                self.block,
-                self.drafter,
-                ids,
-                max_tokens,
-                size=block_size,
-                eos=eos,
-                mode=mode,
-                adaptive=adaptive,
-                stats_out=stats,
-            )
-            try:
-                for raw_chunk in gen_q35:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_q35.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0)) + float(
-                stats.get("drafter_prompt_s", 0.0)
-            )
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=stats.get("tokens", emitted_total) / rounds_s
-                if rounds_s > 0
-                else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
-            )
-            return
+        def plain_tokens():
+            for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk):
+                if resp.prompt_tps:
+                    stats_out["prompt_s"] = resp.prompt_tokens / resp.prompt_tps
+                yield [int(resp.token)]
 
-        from mlx_lm import stream_generate as mlx_stream_generate
-        from mlx_lm.sample_utils import make_sampler
-
-        sampler = make_sampler(temp=temp, top_p=top_p)
-        for resp in mlx_stream_generate(
-            self.model,
-            self.tokenizer,
-            ids,
-            max_tokens=max_tokens,
-            sampler=sampler,
-        ):
-            tid = int(resp.token)
-            token_ids = [] if (resp.finish_reason == "stop" and tid in eos) else [tid]
-            yield Chunk(
-                text=resp.text,
-                token_ids=token_ids,
-                finish_reason=resp.finish_reason,
-                prompt_tokens=resp.prompt_tokens,
-                generation_tokens=resp.generation_tokens,
-                prompt_tps=resp.prompt_tps,
-                generation_tps=resp.generation_tps,
-            )
+        return plain_tokens()
 
     def stream(
         self,

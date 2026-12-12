@@ -25,7 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, e4m3_table_np
+from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, e4m3_table_np, rtr_wpr
 from runtime_cuda.qwen4.codec import (
     ColdExpertBlobStore,
     E2M1_NP,
@@ -49,6 +49,8 @@ from runtime_cuda.qwen4.codec import (
 from runtime_cuda.qwen4.embedding import StreamingEmbedding
 
 from .. import lamq as L
+from ..chunk_gdn import CHUNK_SIZE, chunk_gated_delta_mlx
+from ..model import _with_vjp
 from ..vision_common import IMAGE_TOKEN_ID
 from ..prompt_cache_disk import CudaPromptCache
 from ..inkling.fast_kernels import (
@@ -57,6 +59,7 @@ from ..inkling.fast_kernels import (
     UnifiedMoESide,
     _is_m4,
     _lut_inputs,
+    _make_dense_dequant_kernel,
     _make_moe_plan_only_kernel,
     _make_unified_moe_kernel,
     _moe_kernel_fids,
@@ -552,6 +555,58 @@ def _steering_linear(x: mx.array, weight: mx.array) -> mx.array:
     return (x.astype(weight.dtype) @ weight.T).astype(x.dtype)
 
 
+def _nvfp4_weight(codes, block_scales, outer, m, n):
+    e2m1, e4m3, _ = _nvfp4_luts_mx()
+    c = codes.astype(mx.uint32)
+    vals = mx.stack([e2m1[c & 0xF], e2m1[c >> 4]], axis=-1).reshape(m, n // 16, 16)
+    bs = e4m3[block_scales.astype(mx.uint32)]
+    return (vals * bs[..., None]).reshape(m, n) * outer.astype(mx.float32).reshape(1, 1)
+
+
+def _materialize(x):
+    """Make a new leaf at a first-order custom VJP boundary.
+
+    MLX retains the graph of arrays evaluated inside a VJP, including all
+    decoded weights. Copy just the result through unified memory to release
+    its producers. The buffer protocol has no bfloat16 format.
+    """
+    if x.dtype == mx.bfloat16:
+        return mx.array(memoryview(x.view(mx.uint16))).view(mx.bfloat16)
+    return mx.array(memoryview(x))
+
+
+def _packed_transpose(gy, fmt, m, n, codes, scales=None, lut=None, s_in=None, s_out=None,
+                      block_scales=None, outer=None, s_blk=None):
+    """Transpose one frozen projection. Only the current matrix is decoded."""
+    g = gy.reshape(-1, m).astype(mx.float32)
+    if fmt == "fp16":
+        return g @ codes.astype(gy.dtype).astype(mx.float32)
+    if fmt == "nvfp4r":
+        _, _, h16 = _nvfp4_luts_mx()
+        gx = g @ _nvfp4_weight(codes, block_scales, outer, m, n)
+        return ((gx.reshape(-1, 16) @ h16) * s_blk).reshape(-1, n)
+    if s_out is not None:
+        g = _rot_apply_vec(g, s_out)
+    words = _u32_view(codes, m)
+    scales = scales.astype(mx.float16)
+    if fmt in CUSTOM_RTR_FORMATS:
+        # Reuse DenseStage's periodic decoder for one matrix. With a per-matrix
+        # lookup table the seven shared table arguments are unused.
+        fid = FK_FMT_ID[fmt]
+        kernel = _make_dense_dequant_kernel(n, (fid,), matrix_luts=True)
+        dims = _u32(fid, m, words.shape[1], 0, 0, 0, 0, 0)
+        table = lut.astype(mx.float16)
+        ntg = 10 if _is_m4() else 160
+        w = kernel(template=[("N_MATS", 1)], inputs=[words, scales, table, dims, *([table] * 7), _u32(m, 1, ntg)],
+                   grid=(ntg * 256, 1, 1), threadgroup=(256, 1, 1),
+                   output_shapes=[(m, n)], output_dtypes=[mx.float16])[0]
+    elif is_rtr_fmt(fmt):
+        w = L.tr_dequant(words, lut, scales, m, n, PERIODIC_RTR_KSEQ[fmt][0])
+    else:
+        w = L.lm_dequant(words, lut, scales, m, n, int(fmt[2:]))
+    return _rot_apply_vec(g.astype(mx.float16) @ w, s_in, transpose=True)
+
+
 def _packed_matvec_mx(
     x: mx.array,
     fmt: str,
@@ -578,14 +633,8 @@ def _packed_matvec_mx(
         return _dense_linear(x2, codes.astype(dt)).reshape(*orig, m)
 
     if fmt == "nvfp4r":
-        e2m1, e4m3, _ = _nvfp4_luts_mx()
         xr = _block16_rht_in_mx(x2, s_blk)
-        c = codes.astype(mx.uint32)
-        lo = e2m1[c & 0xF]
-        hi = e2m1[c >> 4]
-        vals = mx.stack([lo, hi], axis=-1).reshape(m, n // 16, 16)
-        bs = e4m3[block_scales.astype(mx.uint32)]
-        W = (vals * bs[..., None]).reshape(m, n) * outer.astype(mx.float32).reshape(1, 1)
+        W = _nvfp4_weight(codes, block_scales, outer, m, n)
         return _dense_linear(xr, W).astype(dt).reshape(*orig, m)
 
     xr = x2 if pre_rotated else _rot_apply_vec(x2, s_in, out_half=dense_stage is not None)
@@ -614,6 +663,13 @@ def _packed_matvec_mx(
     return y.astype(dt).reshape(*orig, m)
 
 
+def _add_user_loras(y, x, loras):
+    for a, b, scale in loras:
+        dx = _dense_linear(x.astype(mx.float32), a)
+        y = y + (_dense_linear(dx, b) * scale).astype(x.dtype)
+    return y
+
+
 class PackedQwen4LinearMLX:
     def __init__(
         self,
@@ -628,9 +684,14 @@ class PackedQwen4LinearMLX:
     ):
         self.fmt = fmt
         self.m, self.n = int(shape[0]), int(shape[1])
+        self.out_features, self.in_features = self.m, self.n
+        self.user_loras: list[tuple[mx.array, mx.array, float]] = []
+        self.train_lora = None
+        self._training_mode = False
         self.lut = tensors.get("lut", luts.get(fmt))
         self.codes = tensors["dense" if fmt == "fp16" else "codes"]
         self.scales = tensors.get("scales")
+        self.biases = tensors.get("biases")
         self.s_in = tensors.get("s_in")
         self.s_out = tensors.get("s_out")
         self.block_scales = tensors.get("block_scales")
@@ -663,15 +724,38 @@ class PackedQwen4LinearMLX:
         if self.lora_A is not None and self.lora_B is not None:
             dx = _dense_linear(x.astype(mx.float32), self.lora_A.astype(mx.float32))
             y = y + _dense_linear(dx, self.lora_B.astype(mx.float32)).astype(x.dtype)
+        if self.user_loras:
+            y = _add_user_loras(y, x, self.user_loras)
+        if self._training_mode and self.train_lora is not None:
+            y = y + self.train_lora.delta(x)
         return y
 
-    def __call__(self, x: mx.array) -> mx.array:
-        y = _packed_matvec_mx(
+    def _forward(self, x):
+        return _packed_matvec_mx(
             x, self.fmt, self.codes, self.scales, self.lut, self.m, self.n,
             s_in=self.s_in, s_out=self.s_out,
             block_scales=self.block_scales, outer=self.outer, s_blk=self.s_blk,
             dense_stage=self._stage,
         )
+
+    def _backward(self, gy):
+        return _packed_transpose(gy, self.fmt, self.m, self.n, self.codes, self.scales, self.lut,
+                                 self.s_in, self.s_out, self.block_scales, self.outer, self.s_blk)
+
+    def _vjp(self, x, gy, _):
+        return (self._backward(gy).reshape(x.shape).astype(x.dtype),)
+
+    def _as_q8(self, extra_rows=None):
+        codes, scales, biases = _repack_packed_linear_to_mlx_q8(self, extra_rows)
+        return PackedQwen4LinearMLX("q8", (self.m, self.n), dict(codes=codes, scales=scales, biases=biases), {})
+
+    def _q8(self, x):
+        return _q8_matmul(x, (self.codes, self.scales, self.biases))
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if self.fmt == "q8":
+            return self._post(self._q8(x)[..., :self.m], x)
+        y = _with_vjp(self._forward, self._vjp)(x) if self._training_mode else self._forward(x)
         return self._post(y, x)
 
 
@@ -708,6 +792,14 @@ class FusedDenseStageMLX:
     def __call__(self, x: mx.array) -> list[mx.array]:
         if not self.can_fuse:
             return [lin(x) for lin in self.linears]
+        forward = _with_vjp(self._forward, self._vjp) if self.linears[0]._training_mode else self._forward
+        return [lin._post(y, x) for lin, y in zip(self.linears, forward(x))]
+
+    def _vjp(self, x, grads, _):
+        gx = sum(lin._backward(gy) for lin, gy in zip(self.linears, grads))
+        return (gx.reshape(x.shape).astype(x.dtype),)
+
+    def _forward(self, x):
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.n)
         T = x2.shape[0]
@@ -719,13 +811,13 @@ class FusedDenseStageMLX:
             m0 = self.linears[0].m
             y_all = self.stage.matmul_rotated_f16(xr, T)  # [T, nm * m0]
             yr = _rot_apply_vec(y_all.reshape(T, nm, m0), self.s_out_stack, transpose=True)
-            return [lin._post(yr[:, idx, :].astype(x.dtype).reshape(*orig, m0), x) for idx, lin in enumerate(self.linears)]
+            return [yr[:, idx, :].astype(x.dtype).reshape(*orig, m0) for idx in range(nm)]
         parts = self.stage.matmul_rotated_f16_parts(xr, T, out_dtype=mx.float32)
         outs = []
         for p, lin in zip(parts, self.linears):
             if lin.s_out is not None:
                 p = _rot_apply_vec(p, lin.s_out, transpose=True)
-            outs.append(lin._post(p.astype(x.dtype).reshape(*orig, lin.m), x))
+            outs.append(p.astype(x.dtype).reshape(*orig, lin.m))
         return outs
 
 
@@ -802,6 +894,7 @@ class PackedQwen4LMHeadMLX:
     """Bucketed 248K `lm_head` fused into ONE Metal 4 `DenseStage` launch (+ tiny FP16 special-token slice)."""
 
     def __init__(self, packed_dir: Path, luts: dict[str, mx.array], fast_luts: dict[str, mx.array]):
+        self._training_mode = False
         self.meta = json.loads((packed_dir / "head_meta.json").read_text())
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         self.luts = luts
@@ -824,6 +917,7 @@ class PackedQwen4LMHeadMLX:
             self.buckets.append(d)
 
         full_order = np.concatenate(order_parts, axis=0)
+        self.order = mx.array(full_order, dtype=mx.int32)
         inv = np.empty(self.V, dtype=np.int32)
         inv[full_order] = np.arange(self.V, dtype=np.int32)
         self.inv_perm = mx.array(inv, dtype=mx.int32)
@@ -840,10 +934,12 @@ class PackedQwen4LMHeadMLX:
             s_in_g = mx.stack([b["s_in"].astype(mx.float32) for b in cur_q], axis=0)
             mx.eval(s_in_g)
             self._fast_groups.append({"kind": "stage", "stage": st_g, "s_in": s_in_g, "n_mats": len(cur_q)})
-            for bucket in cur_q:
-                # The stage owns these buckets for decode and prefill alike.
-                for key in ("codes", "scales", "s_in", "lut"):
-                    bucket.pop(key, None)
+            # Keep only views into the fused packed buffers for bucket-wise backward.
+            word = 0
+            for i, (bucket, (lo, hi)) in enumerate(zip(cur_q, st_g.slices)):
+                size = bucket["codes"].nbytes // 4
+                bucket.update(codes=st_g.codes[word:word + size], scales=st_g.scales[lo:hi], s_in=s_in_g[i])
+                word += size
             cur_q.clear()
 
         for b in self.buckets:
@@ -856,6 +952,27 @@ class PackedQwen4LMHeadMLX:
         mx.eval(self.inv_perm)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._training_mode:
+            return _with_vjp(self._forward, self._vjp)(x)
+        return self._forward(x)
+
+    def _vjp(self, x, gy, _):
+        g = gy.reshape(-1, self.V)
+        gx = mx.zeros((g.shape[0], self.D), mx.float32)
+        lo = 0
+        for b in self.buckets:
+            fmt, m = b["fmt"], b["m"]
+            gx = gx + _packed_transpose(
+                g[:, self.order[lo:lo + m]], fmt, m, self.D,
+                b["dense"].astype(x.dtype) if fmt == "fp16" else b["codes"], b.get("scales"),
+                b.get("lut", self.luts.get(fmt)), b.get("s_in"),
+            )
+            # Release this bucket's dense weights before decoding the next.
+            gx = _materialize(gx)
+            lo += m
+        return (gx.reshape(x.shape).astype(x.dtype),)
+
+    def _forward(self, x):
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
         T = x2.shape[0]
@@ -879,7 +996,10 @@ class PackedQwen4LMHeadMLX:
                 ).astype(mx.float32)
                 parts.append(y_b)
         packed_logits = mx.concatenate(parts, axis=-1)
-        return packed_logits[:, self.inv_perm].reshape(*orig, self.V)
+        logits = packed_logits[:, self.inv_perm].reshape(*orig, self.V)
+        # The custom backward only needs the packed buckets. Release the
+        # decoded head and intermediate logits before replaying the layers.
+        return _materialize(logits) if self._training_mode else logits
 
 
 _MAX_ROUTED_SLOTS = 256  # The grouped Metal kernel encodes each slot index in one byte.
@@ -1057,6 +1177,7 @@ class PackedQwen4MoEMLX:
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.luts = luts
+        self._training_mode = False
         self.cold_store = cold_store
         self.is_split = bool(layer_meta.get("is_split", False))
         pref = prefix or f"model.language_model.layers.{layer_idx}"
@@ -1217,9 +1338,31 @@ class PackedQwen4MoEMLX:
         self.dn_slabs.clear()
         self._fast_moe = True
 
-    def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int) -> mx.array:
+    @staticmethod
+    def _unified_weights(e, fmt, side, s_blk, s_out, mask):
+        """Read one expert from the single packed allocation owned by UnifiedMoESide."""
+        m, n = side.m_rows, side.n_cols
+
+        def take(buffer, offsets, width):
+            return mx.slice(buffer, offsets[e:e + 1], [0], [m * width]).reshape(m, width)
+
+        if fmt == "nvfp4r":
+            return dict(codes=take(side.codes, side.exp_code_off, n // 8).view(mx.uint8),
+                        block_scales=take(side.nv_scales, side.exp_nv_scale_off, n // 16),
+                        outer=side.nv_outer[e], s_blk=s_blk[e])
+        weights = dict(codes=take(side.codes, side.exp_code_off, rtr_wpr(n, fmt)),
+                       scales=take(side.scales, side.exp_scale_off, 1).reshape(m))
+        if s_out is not None and (mask is None or np.asarray(mask)[e]):
+            weights["s_out"] = s_out[e]
+        return weights
+
+    def _expert_weights(self, e):
         gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
-        if self.gu_slot[e] >= 0:
+        if self._fast_moe:
+            gu = self._unified_weights(e, gf, self._gu_side, self._gu_s_blk_all, self._gu_s_out_all, self._gu_out_mask)
+            dn = self._unified_weights(e, df, self._dn_side, self._dn_s_blk_all, self._dn_s_out_all, self._dn_out_mask)
+            dn["s_in"] = self._dn_s_in_all[e]
+        elif self.gu_slot[e] >= 0:
             gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
             dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
         else:
@@ -1237,6 +1380,10 @@ class PackedQwen4MoEMLX:
 
             gu = unpack("gu", gf, 2 * self.I)
             dn = unpack("dn", df, self.H)
+        return gf, df, gu, dn
+
+    def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int):
+        gf, df, gu, dn = self._expert_weights(e)
 
         def project(side, fmt, weights, x, xr, m, n, tables):
             signs = weights.get("s_out")
@@ -1255,9 +1402,9 @@ class PackedQwen4MoEMLX:
 
         gu_out = project("gu", gf, gu, x, xr_gu, 2 * self.I, self.H, self.gu_luts).astype(x.dtype)
         mid = _pc_swiglu_c(gu_out, self.I)
-        return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts)
+        return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts), gu_out
 
-    def _fast_experts(self, x, part, top_w, sh):
+    def _fast_experts(self, x, part, top_w=None, sh=None):
         """Reuse one expert ordering for both tiled projections."""
         k = part.shape[1]
         eids = part.reshape(-1).astype(mx.uint32)
@@ -1287,9 +1434,36 @@ class PackedQwen4MoEMLX:
             dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=order)
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
+        if self._training_mode:
+            return dn_out, gu_out
         if k == 8 and dn_out.dtype == top_w.dtype == mx.float32 and mx.default_device() == mx.gpu:
             return _q4_moe_sum(dn_out, top_w, sh)
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
+
+    def _experts_vjp(self, inputs, grads, outputs):
+        x, part = inputs
+        # Only dn feeds the loss. gu is saved for the SwiGLU derivative.
+        g_dn, _ = grads
+        _, gu_out = outputs
+        ids = np.asarray(part).reshape(-1)
+        chunks, positions, pending = [], [], []
+        experts = np.unique(ids)
+        for i, e in enumerate(experts, 1):
+            pos = mx.array(np.flatnonzero(ids == e), mx.int32)
+            gf, df, gu, dn = self._expert_weights(e)
+            g_mid = _packed_transpose(g_dn[pos], df, self.H, self.I, lut=self.dn_luts.get(df), **dn)
+            _, (g_gu,) = mx.vjp(lambda z: _pc_swiglu_c(z, self.I), [gu_out[pos]], [g_mid.astype(x.dtype)])
+            dx = _packed_transpose(g_gu, gf, 2 * self.I, self.H, lut=self.gu_luts.get(gf), s_in=self.gu_s_in, **gu)
+            positions.append(pos)
+            pending.append(dx)
+            # Bound decoded weights for resident packs as well as flash.
+            # Finish the partial group too, before another layer is replayed.
+            if i % 8 == 0 or i == len(experts) or self.gu_slot[e] < 0:
+                chunks.append(_materialize(mx.concatenate(pending)))
+                pending.clear()
+        rows = mx.concatenate(positions) // part.shape[1]
+        gx = mx.zeros(x.shape, mx.float32).at[rows].add(mx.concatenate(chunks))
+        return gx.astype(x.dtype), mx.zeros_like(part)
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
         B, T, H = hidden_states.shape
@@ -1303,17 +1477,32 @@ class PackedQwen4MoEMLX:
         sh = mx.sigmoid(_steering_linear(x, self.shared_gate_w)) * sh
 
         logits = x.astype(mx.float32) @ self.router_w.T
-        if self.E == 256 and k == 8 and self.cfg.norm_topk_prob and mx.default_device() == mx.gpu:
+        if not self._training_mode and self.E == 256 and k == 8 and self.cfg.norm_topk_prob and mx.default_device() == mx.gpu:
             part, top_w = _qwen4_softmax_top8_norm(logits)
         else:
             probs = mx.softmax(logits, axis=-1)
             part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
+            if self._training_mode:
+                # Hold the discrete choices fixed and differentiate the selected probabilities.
+                part = mx.stop_gradient(part)
             top_w = mx.take_along_axis(probs, part, axis=-1)
             if self.cfg.norm_topk_prob:
                 top_w = top_w / mx.sum(top_w, axis=-1, keepdims=True)
 
         run = self._fast_experts if self._fast_moe else self._stream_experts
         chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._streamed_sides else N
+        if self._training_mode:
+            # Resident packs can process the entire prefill. Group streamed chunks
+            # for backward so each active expert is decoded only once per batch.
+            def routed(x, part):
+                if N <= chunk_n:
+                    return run(x, part)
+                chunks = [run(x[i:i + chunk_n], part[i:i + chunk_n]) for i in range(0, N, chunk_n)]
+                return tuple(mx.concatenate(values) for values in zip(*chunks))
+
+            dn, _ = _with_vjp(routed, self._experts_vjp)(x, part)
+            return _moe_reduce_c(dn, top_w, sh, N, k, H).reshape(B, T, H)
+
         if N <= chunk_n:
             return run(x, part, top_w, sh).reshape(B, T, H)
         chunks = []
@@ -1322,17 +1511,20 @@ class PackedQwen4MoEMLX:
             chunks.append(self._stream_experts(x[rows], part[rows], top_w[rows], sh[rows], N * k))
         return mx.concatenate(chunks).reshape(B, T, H)
 
-    def _stream_experts(self, x, part, top_w, sh, routed_slots=None):
+    def _stream_experts(self, x, part, top_w=None, sh=None, routed_slots=None):
         N, H = x.shape
         k = part.shape[1]
         # Stream one expert at a time, then restore router order for the same reduction as whole packs.
         ids = np.asarray(part).reshape(-1)
         xr_all = _rot_apply_vec(x, self.gu_s_in, transpose=False)
-        positions, outputs = [], []
+        positions, outputs, gates = [], [], []
         for e in np.unique(ids):
             pos = np.flatnonzero(ids == e)
             tok = mx.array(pos // k, dtype=mx.int32)
-            y = self._run_one_expert(e, x[tok], xr_all[tok], routed_slots or N * k).astype(mx.float32)
+            y, gu = self._run_one_expert(e, x[tok], xr_all[tok], routed_slots or N * k)
+            y = y.astype(mx.float32)
+            if self._training_mode:
+                gates.append(gu)
             if self.gu_slot[e] < 0:
                 # Break the lazy graph's references to cold weights before staging another expert.
                 mx.eval(y)
@@ -1340,6 +1532,8 @@ class PackedQwen4MoEMLX:
             outputs.append(y)
         order = mx.array(np.argsort(np.concatenate(positions)), dtype=mx.int32)
         routed = mx.concatenate(outputs)[order]
+        if self._training_mode:
+            return routed, mx.concatenate(gates)[order]
         return _moe_reduce_c(routed, top_w, sh, N, k, H)
 
 
@@ -1357,9 +1551,6 @@ class Qwen4GatedResidualMLX:
         self.use_combine = use_combine
         self.block_inject = weight("block_inject_weight") if use_combine else None
         self._fast_q8 = False
-        self._down_m = 0
-        self._dn_q8: tuple[mx.array, mx.array, mx.array] | None = None
-        self._up_q8: tuple[mx.array, mx.array, mx.array] | None = None
 
         if layer_idx is None:
             self._down_w = weight("input_mix_weight_down")
@@ -1381,12 +1572,9 @@ class Qwen4GatedResidualMLX:
             dn = _mk("input_mix_weight_down")
             up = _mk("input_mix_weight_up")
             if not native and _can_repack_hc_q8(dn, up):
-                self._down_m = dn.m
-                self._dn_q8 = _repack_packed_linear_to_mlx_q8(dn, extra_rows_bf16=self.block_inject)
-                self._up_q8 = _repack_packed_linear_to_mlx_q8(up)
+                self.down = dn._as_q8(self.block_inject)
+                self.up = up._as_q8()
                 self._fast_q8 = True
-                self.down = None
-                self.up = None
                 self.block_inject = None
                 del dn, up
                 mx.clear_cache()
@@ -1394,22 +1582,24 @@ class Qwen4GatedResidualMLX:
                 self.down = dn
                 self.up = up
 
-    def __call__(self, hyper_input: mx.array):
-        h_norm = qwen4_rms_norm_mx(hyper_input, self.hc_norm, self.eps, group_size=self.hidden_size)
+    def __call__(self, hyper_input: mx.array, *, training=False):
+        # The final mixer has dense steering weights instead of packed linears.
+        training = getattr(self.down, "_training_mode", training)
+        norm = _rms_norm_group_c if training else qwen4_rms_norm_mx
+        mix = _hc_mix_reference if training else _hc_mix_c
+        h_norm = norm(hyper_input, self.hc_norm, self.eps, self.hidden_size)
         if self._fast_q8:
-            dn_all = _q8_matmul(h_norm, self._dn_q8)
-            mix_w = _hc_silu_div_c(dn_all[..., : self._down_m], self.inv_hc)
-            up_out = _q8_matmul(mix_w, self._up_q8)
-            mixed = _hc_mix_c(up_out, h_norm, self.hc_count, self.hidden_size)
-            if not self.use_combine:
-                return mixed
-            inj = _hc_inj_c(dn_all[..., self._down_m :], self.inv_hc)
-            return mixed, hyper_input, inj
-        mix_w = _hc_silu_div_c(self.down(h_norm), self.inv_hc)
-        mixed = _hc_mix_c(self.up(mix_w), h_norm, self.hc_count, self.hidden_size)
+            # Only the first rows are the projection. Injection shares its matmul.
+            dn_all = self.down._q8(h_norm)
+            down = self.down._post(dn_all[..., :self.down.m], h_norm)
+        else:
+            down = self.down(h_norm)
+        mix_w = _hc_silu_div_c(down, self.inv_hc)
+        mixed = mix(self.up(mix_w), h_norm, self.hc_count, self.hidden_size)
         if not self.use_combine:
             return mixed
-        inj = _hc_inj_c(_steering_linear(h_norm, self.block_inject), self.inv_hc)
+        raw = dn_all[..., self.down.m:] if self._fast_q8 else _steering_linear(h_norm, self.block_inject)
+        inj = _hc_inj_c(raw, self.inv_hc)
         return mixed, hyper_input, inj
 
 
@@ -1464,6 +1654,7 @@ class Qwen4CacheMLX:
         self.rope_delta = 0
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
+        self.gdn_tail = {}
         self.k_cache: dict[int, mx.array] = {}
         self.v_cache: dict[int, mx.array] = {}
         self.k_scale: dict[int, mx.array] = {}
@@ -1550,7 +1741,7 @@ class Qwen4CacheMLX:
         self.qsa_k_raw[li] = _write_ring(ring, raw, start)
 
     def materialize(self, *outputs) -> None:
-        mx.eval(*outputs, self.gdn_rec, self.gdn_conv, self.ple_conv, self.qsa_k_raw,
+        mx.eval(*outputs, self.gdn_rec, self.gdn_tail, self.gdn_conv, self.ple_conv, self.qsa_k_raw,
                 self.qsa_k_cmp, *(getattr(self, name) for name in self._kv_names))
 
     def clone_state(self) -> dict[str, Any]:
@@ -1570,6 +1761,7 @@ class Qwen4CacheMLX:
         self.qsa_k_raw = {li: mx.array(r) for li, r in snap["qsa_k_raw"].items()}
         self.gdn_conv = dict(snap["gdn_conv"])
         self.gdn_rec = dict(snap["gdn_rec"])
+        self.gdn_tail.clear()
         self.ple_ctx = {k: None if v is None else v.copy() for k, v in snap["ple_ctx"].items()}
         self.ple_conv = dict(snap["ple_conv"])
 
@@ -1732,7 +1924,7 @@ def _qsa_sparse_metal(q, selected, k_parts, v_parts, start, gs, bits):
     )[0]
 
 
-def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budget: int, bits: int):
+def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budget: int, bits: int, training=False):
     b, heads, length, dim = q.shape
     end = start + length
     scale = dim ** -0.5
@@ -1741,8 +1933,14 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
     # vector kernel and CPU do not need this workaround.
     precise = (mx.default_device() == mx.gpu and length > 8 and dim <= 2048
                and q.dtype in (mx.bfloat16, mx.float32))
-    if end <= budget and not precise:
+    if end <= budget and (training or not precise):
         k, v = (_unpack_kv([a[:, :, :end] for a in parts], bits) for parts in (k_parts, v_parts))
+        if training:
+            # MLX's short-query vector kernel omits the logsumexp needed by
+            # backward. Left padding keeps the causal mask aligned to the keys.
+            if length <= 8:
+                q = mx.pad(q, [(0, 0), (0, 0), (16 - length, 0), (0, 0)])
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")[:, :, -length:]
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale,
                                                     mask="causal" if length > 1 else None)
 
@@ -1765,9 +1963,15 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
             tiles.append(mx.argsort(-scores, axis=-1)[..., :keep])
         selected = tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=1)
 
-    if mx.default_device() == mx.gpu and bits in (0, 4, 8) and dim <= 2048:
+    if training:
+        selected = mx.stop_gradient(selected)
+    elif mx.default_device() == mx.gpu and bits in (0, 4, 8) and dim <= 2048:
         return _qsa_sparse_metal(q, selected, k_parts, v_parts, start, gs, bits)
 
+    if training and not bits:
+        # Several queries gather the same rows. Accumulate their scatter-add
+        # gradients in float32, independent of the order of bfloat16 updates.
+        k_parts, v_parts = ([parts[0].astype(mx.float32)] for parts in (k_parts, v_parts))
     offsets = mx.arange(gs)
     outputs = []
     row_bytes = sum(a.shape[-1] * a.itemsize for parts in (k_parts, v_parts) for a in parts)
@@ -1785,6 +1989,8 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
         valid = mx.concatenate([tokens < complete * gs, tails < counts], axis=-1)
         qt = q[:, :, t:t + n].transpose(0, 2, 1, 3).reshape(b * n, heads, 1, dim)
         kt, vt = (_gather_kv(parts, indices, bits) for parts in (k_parts, v_parts))
+        if training:
+            kt, vt = kt.astype(q.dtype), vt.astype(q.dtype)
         out = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=scale, mask=valid.reshape(b * n, 1, 1, -1))
         if length > gather_tile:
             mx.eval(out)
@@ -1793,6 +1999,9 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
 
 
 class Qwen4DecoderLayerMLX:
+    _training_mode = False
+    _gate_loras = None
+
     def __init__(
         self,
         layer_idx: int,
@@ -1853,6 +2062,7 @@ class Qwen4DecoderLayerMLX:
                 steering[f"{pref}.linear_attn.in_proj_a.weight"].astype(mx.bfloat16),
                 steering[f"{pref}.linear_attn.in_proj_b.weight"].astype(mx.bfloat16),
             ], axis=0)
+            self._gate_loras = ([], [])
             self.conv_w = steering[f"{pref}.linear_attn.conv1d.weight"].squeeze(1).T.astype(mx.float32)
             self.A_log = steering[f"{pref}.linear_attn.A_log"].astype(mx.float32)
             self.A_exp_neg = -mx.exp(self.A_log)
@@ -1886,11 +2096,40 @@ class Qwen4DecoderLayerMLX:
             self.idx_q_norm = attn_weight("indexer.q_layernorm")
             self.idx_k_norm = attn_weight("indexer.k_layernorm")
 
+        self._reset_decode_step()
+
+    def _reset_decode_step(self):
         # Capture the fixed-shape, resident layer only. A weak reference avoids
         # keeping the packed weights alive after the decoder is released.
         self._decode_step = None
         if self.layer_type == "linear_attention" and self.mlp._fast_moe:
             self._decode_step = mx.compile(partial(type(self)._gdn_step, weakref.proxy(self)))
+
+    def named_lora_targets(self) -> dict[str, PackedQwen4LinearMLX | tuple]:
+        targets = {
+            "attn_hyper_connection.dn": self.attn_hc.down,
+            "attn_hyper_connection.up": self.attn_hc.up,
+            "mlp_hyper_connection.dn": self.mlp_hc.down,
+            "mlp_hyper_connection.up": self.mlp_hc.up,
+            "mlp.shared_expert.gate_proj": self.mlp.shared_gate,
+            "mlp.shared_expert.up_proj": self.mlp.shared_up,
+            "mlp.shared_expert.down_proj": self.mlp.shared_down,
+        }
+        if self.has_ple:
+            targets["ple.key_proj"] = self.ple_key_proj
+            targets["ple.value_proj"] = self.ple_value_proj
+        if self.layer_type == "linear_attention":
+            for name in ("in_proj_qkv", "in_proj_z", "out_proj"):
+                targets[f"linear_attn.{name}"] = getattr(self, name)
+            # Dense steering matrices accept inference adapters only.
+            a, b = mx.split(self.in_proj_ab, 2, axis=0)
+            targets["linear_attn.in_proj_a"] = (a, self._gate_loras[0])
+            targets["linear_attn.in_proj_b"] = (b, self._gate_loras[1])
+        else:
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                if hasattr(self, name):
+                    targets[f"self_attn.{name}"] = getattr(self, name)
+        return {f"layers.{self.layer_idx}.{name}": lin for name, lin in targets.items()}
 
     @staticmethod
     def _depthwise_causal_conv1d(x_btc: mx.array, w_kc: mx.array, state: mx.array | None, dilation: int) -> tuple[mx.array, mx.array]:
@@ -1927,14 +2166,15 @@ class Qwen4DecoderLayerMLX:
         emb = mx.array(emb_np, dtype=hidden_states.dtype)
 
         k_raw, val = self.ple_kv_fused(emb)
-        key_n = qwen4_rms_norm_mx(k_raw, self.ple_norm_key, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
+        norm = _rms_norm_group_c if self._training_mode else qwen4_rms_norm_mx
+        key_n = norm(k_raw, self.ple_norm_key, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
         key_n = key_n.reshape(B, T, self.cfg.hc_count, self.cfg.hidden_size)
-        q_n = qwen4_rms_norm_mx(hidden_states, self.ple_norm_query, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
+        q_n = norm(hidden_states, self.ple_norm_query, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
         q_n = q_n.reshape(B, T, self.cfg.hc_count, self.cfg.hidden_size)
         gate = mx.sum(key_n.astype(mx.float32) * q_n.astype(mx.float32), axis=-1, keepdims=True) / math.sqrt(self.cfg.hidden_size)
         gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
         gv = (mx.sigmoid(gate) * mx.expand_dims(val.astype(mx.float32), axis=-2)).astype(hidden_states.dtype).reshape(B, T, -1)
-        gv_norm = qwen4_rms_norm_mx(gv, self.ple_norm_conv, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
+        gv_norm = norm(gv, self.ple_norm_conv, self.cfg.rms_norm_eps, group_size=self.cfg.hidden_size)
 
         st = cache.ple_conv.get(self.layer_idx) if cache is not None else None
         if record_hist and cache is not None and B == 1:
@@ -1947,6 +2187,13 @@ class Qwen4DecoderLayerMLX:
             cache.ple_conv[self.layer_idx] = new_st
         return gv + conv_out
 
+    def _apply_gate_loras(self, x, ab):
+        if not self._gate_loras or not any(self._gate_loras):
+            return ab
+        a, b = mx.split(ab, 2, axis=-1)
+        return mx.concatenate([_add_user_loras(a, x, self._gate_loras[0]),
+                               _add_user_loras(b, x, self._gate_loras[1])], axis=-1)
+
     def _run_gdn(self, x: mx.array, cache: Qwen4CacheMLX | None, *, record_hist: bool = False) -> mx.array:
         B, T, _ = x.shape
         mixed_qkv, z_raw = self.qkvz_fused(x)
@@ -1957,7 +2204,7 @@ class Qwen4DecoderLayerMLX:
         DV = self.cfg.linear_value_head_dim
 
         if (
-            B >= 1 and T >= 1
+            not self._training_mode and B >= 1 and T >= 1
             and mx.default_device() == mx.gpu
             and self.cfg.linear_conv_kernel_dim == 4
             and DK == DV
@@ -1966,7 +2213,7 @@ class Qwen4DecoderLayerMLX:
         ):
             # A single batched matrix-vector product keeps the gate reduction
             # identical to one-token decode regardless of the prefill chunk size.
-            ab = (self.in_proj_ab @ x[..., None]).squeeze(-1)
+            ab = self._apply_gate_loras(x, (self.in_proj_ab @ x[..., None]).squeeze(-1))
             CD = mixed_qkv.shape[-1]
             c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
             S = cache.gdn_rec.get(self.layer_idx) if cache is not None else None
@@ -2018,7 +2265,8 @@ class Qwen4DecoderLayerMLX:
                 cache.gdn_rec[self.layer_idx] = states[-1]
             return self.out_proj(core)
 
-        a_p, b_p = mx.split(x @ self.in_proj_ab.T, 2, axis=-1)
+        a_p, b_p = mx.split(self._apply_gate_loras(x, x @ self.in_proj_ab.T), 2, axis=-1)
+        tail = cache.gdn_tail.pop(self.layer_idx, None) if cache is not None else None
         z = z_raw.reshape(B, T, HV, DV)
         c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
         if record_hist and cache is not None and B == 1:
@@ -2035,7 +2283,8 @@ class Qwen4DecoderLayerMLX:
         v = conv_y[..., 2 * self.key_dim :].reshape(B, T, HV, DV)
 
         rep = HV // HK
-        if rep > 1:
+        chunked = self._training_mode and T > 1 and not record_hist
+        if rep > 1 and not chunked:
             q = mx.repeat(q, rep, axis=2)
             k = mx.repeat(k, rep, axis=2)
 
@@ -2064,6 +2313,27 @@ class Qwen4DecoderLayerMLX:
             core = mx.expand_dims(ot, axis=1).astype(x.dtype)
             if record_hist and cache is not None and B == 1:
                 cache.gdn_rec_hist[self.layer_idx] = [S]
+        elif chunked:
+            inputs = (qf, kf, vf, g, beta)
+            if tail is not None:
+                # Resume at the last complete WY block. Changing the block
+                # boundaries with the caller's prefill size can round a gate
+                # differently and change subsequent expert routing.
+                S, previous = tail
+                inputs = tuple(mx.concatenate([a, b], axis=1) for a, b in zip(previous, inputs))
+            length = inputs[0].shape[1]
+            split = length - length % CHUNK_SIZE
+            if cache is None or split == length:
+                core, S = chunk_gated_delta_mlx(*inputs, S)
+            else:
+                if split:
+                    prefix, S = chunk_gated_delta_mlx(*(a[:, :split] for a in inputs), S)
+                    inputs = tuple(mx.array(a[:, split:]) for a in inputs)
+                cache.gdn_tail[self.layer_idx] = (S, inputs)
+                core, S = chunk_gated_delta_mlx(*inputs, S)
+                if split:
+                    core = mx.concatenate([prefix, core], axis=1)
+            core = core[:, -T:].astype(x.dtype)
         else:
             outs = []
             s_hist_fb = []
@@ -2110,6 +2380,8 @@ class Qwen4DecoderLayerMLX:
         if hasattr(self, "kv_weight"):
             q_raw = self.q_proj(x)
             k_raw, v_raw = mx.split(x @ self.kv_weight.astype(x.dtype).T, 2, axis=-1)
+            k_raw = self.k_proj._post(k_raw, x)
+            v_raw = self.v_proj._post(v_raw, x)
         else:
             q_raw, k_raw, v_raw = self.qkv_fused(x)
 
@@ -2187,7 +2459,8 @@ class Qwen4DecoderLayerMLX:
             groups = cache.qsa_k_cmp[li]
 
         attn_out = _qsa_attention(q, iq, groups, k_parts, v_parts, start=start_pos, gs=gs,
-                                  budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0)
+                                  budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0,
+                                  training=self._training_mode)
         attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
         return self.o_proj(attn_out)
 
@@ -2224,7 +2497,7 @@ class Qwen4DecoderLayerMLX:
             hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
 
         li = self.layer_idx
-        if (self._decode_step is not None and not record_hist and hidden_states.shape[1] == 1
+        if (not self._training_mode and self._decode_step is not None and not record_hist and hidden_states.shape[1] == 1
                 and cache is not None and li in cache.gdn_rec and li in cache.gdn_conv
                 and mx.default_device() == mx.gpu):
             y, cache.gdn_conv[li], cache.gdn_rec[li] = self._decode_step(
@@ -2307,6 +2580,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         ple_table: str | Path | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
+        self._training_mode = False
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
@@ -2366,6 +2640,55 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+    def named_lora_targets(self) -> dict[str, PackedQwen4LinearMLX | tuple]:
+        """Map canonical names to packed projections or inference-only (weight, adapters) pairs."""
+        return {name: lin for layer in self.layers for name, lin in layer.named_lora_targets().items()}
+
+    def set_training_mode(self, enabled: bool, first_trainable: int = 0) -> None:
+        self._training_mode = self.lm_head._training_mode = enabled
+        self._first_trainable = first_trainable if enabled else 0
+        for i, layer in enumerate(self.layers):
+            # Keep the same attention arithmetic across the detach boundary.
+            layer._training_mode = enabled
+            layer.mlp._training_mode = enabled and i >= self._first_trainable
+            for lin in layer.named_lora_targets().values():
+                if isinstance(lin, PackedQwen4LinearMLX):
+                    lin._training_mode = layer.mlp._training_mode
+
+    def _adapter_slots(self):
+        return {
+            name: (lin[0].shape, lin[1]) if isinstance(lin, tuple) else ((lin.m, lin.n), lin.user_loras)
+            for name, lin in self.named_lora_targets().items()
+        }
+
+    def attach_adapter(self, loaded_adapters):
+        """Replace the user stack only after validating all requested adapters."""
+        from ..lora import _match_adapters
+
+        slots = self._adapter_slots()
+        grouped, stats = _match_adapters(loaded_adapters, {k: shape for k, (shape, _) in slots.items()})
+        replacements = {
+            k: [(mx.array(a, mx.float32), mx.array(b, mx.float32), scale) for a, b, scale in entries]
+            for k, entries in grouped.items()
+        }
+        for name, (_, active) in slots.items():
+            active[:] = replacements.get(name, [])
+        self._adapters_changed()
+        return stats
+
+    def clear_adapters(self) -> None:
+        """Drop inference adapters while preserving steering and training parameters."""
+        for _, active in self._adapter_slots().values():
+            active.clear()
+        self._adapters_changed()
+
+    def _adapters_changed(self):
+        # Compiled single-token steps capture the adapter stack at trace time.
+        for layer in self.layers:
+            if layer._decode_step is not None:
+                layer._reset_decode_step()
+        self._prefix_identity = uuid4().hex
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
@@ -2448,8 +2771,11 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
         custom_rope = position_ids_3d is not None or delta != 0
         # Overlap decode with construction of the following layers.
-        submit = T <= 6 and not self.is_split and mx.default_device() == mx.gpu
-        for layer in self.layers:
+        submit = not self._training_mode and T <= 6 and not self.is_split and mx.default_device() == mx.gpu
+        for i, layer in enumerate(self.layers):
+            if self._training_mode and i and i == self._first_trainable:
+                h = mx.stop_gradient(h)
+                mx.eval(h)
             h = layer.forward_pass1(h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope)
             if submit:
@@ -2462,11 +2788,11 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if return_wide_hidden:
             logits = None
             if logits_mode != "none":
-                logits = self.lm_head(self.final_mixer(h[:, -1:] if logits_mode == "last" else h))
+                logits = self.lm_head(self.final_mixer(h[:, -1:] if logits_mode == "last" else h, training=self._training_mode))
             return logits, h
         if logits_mode == "none" and not return_hidden:
             return None
-        h_final = self.final_mixer(h)
+        h_final = self.final_mixer(h, training=self._training_mode)
         logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
         return (logits, h_final) if return_hidden else logits
 

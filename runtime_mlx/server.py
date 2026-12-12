@@ -50,7 +50,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from runtime_cuda.cli import add_drafter_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs, validate_draft_args
+from runtime_cuda.cli import (
+    add_drafter_args, add_lora_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs,
+    validate_draft_args, validate_lora_args,
+)
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
 MAX_REQUEST_BYTES = 1 << 20
@@ -1058,44 +1061,47 @@ class Engine:
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
-        if fmt not in ("inkling2-packed", "qwen4-packed-1"):
-            raise SystemExit(
-                f"lamq serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
-            )
         self.fmt = fmt
         if fmt != "qwen4-packed-1" and getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 model")
         if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
             raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
         if fmt != "qwen4-packed-1" and args.prefill_chunk < -1:
-            raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
+            raise ValueError("--prefill-chunk must be -1, zero, or positive")
         t = time.perf_counter()
-        if fmt == "qwen4-packed-1":
+        is_qwen4 = fmt == "qwen4-packed-1"
+        options = qwen4_load_kwargs(args) if is_qwen4 else {"codec": getattr(args, "codec", "full")}
+        if fmt == "lamq" and getattr(args, "adapter", None):
+            options["fastpath"] = False
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            verify=not args.no_verify,
+            global_kv=getattr(args, "global_kv", None),
+            **options,
+        )
+        self.tok = self.rt.tokenizer
+        self.m = _unwrap_model(self.rt.model) if fmt == "inkling2-packed" else self.rt.model
+        self.drafter = self.rt.drafter
+        self.ids = {}
+        if getattr(args, "adapter", None):
+            stats = self.rt.attach_adapter(args.adapter, quantize_q8=getattr(args, "adapter_q8", False))
+            count, matched = stats["adapters"], stats["matched_matrices"]
+            log(f"attached {count} LoRA {'adapter' if count == 1 else 'adapters'}, "
+                f"matched {matched} {'matrix' if matched == 1 else 'matrices'}")
+        if fmt in ("opgraph-packed-1", "lamq", "turbo4-packed-1"):
+            self.hf = getattr(self.tok, "_tokenizer", self.tok)
+            self.eos_ids = _eos_ids(self.tok, path)
+            self.prompt_cache = None
+            log(f"loaded {args.model} (single-stream) in {time.perf_counter() - t:.1f}s, "
+                f"{mx.get_active_memory() / 1e9:.2f} GB")
+            return
+        if is_qwen4:
             from .qwen4 import Qwen4PromptCache
 
-            self.rt = Runtime.load(
-                path,
-                drafter=args.drafter,
-                verify=not args.no_verify,
-                global_kv=getattr(args, "global_kv", None),
-                **qwen4_load_kwargs(args),
-            )
-            self.tok = self.rt.tokenizer
             inner = getattr(self.tok, "_tokenizer", None)
             self.hf = inner if (inner is not None and hasattr(inner, "convert_tokens_to_ids")) else self.tok
-            self.m = self.rt.model
-            self.drafter = self.rt.drafter
-            self.ids = {}
-            eos = set(_eos_ids(self.tok))
-            for fname in ("config.json", "generation_config.json"):
-                fpath = path / fname
-                if fpath.exists():
-                    cfg_json = json.loads(fpath.read_text())
-                    cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
-                    if isinstance(cfg_eos, int):
-                        eos.add(cfg_eos)
-                    elif isinstance(cfg_eos, list):
-                        eos.update(int(x) for x in cfg_eos)
+            eos = _eos_ids(self.tok, path)
             for special_eos in ("<|im_end|>", "<|endoftext|>"):
                 fn = getattr(self.hf, "convert_tokens_to_ids", None)
                 if fn is not None:
@@ -1111,18 +1117,7 @@ class Engine:
             log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}, single-stream) in "
                 f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
             return
-        self.rt = Runtime.load(
-            path,
-            drafter=args.drafter,
-            verify=not args.no_verify,
-            codec=getattr(args, "codec", "full"),
-            global_kv=getattr(args, "global_kv", None),
-        )
-        self.tok = self.rt.tokenizer
         self.hf = getattr(self.tok, "_tokenizer", self.tok)
-        self.m = _unwrap_model(self.rt.model)
-        self.drafter = self.rt.drafter
-        self.ids = {}
         for k, s in SPECIAL.items():
             i = self.hf.convert_tokens_to_ids(s)
             if not isinstance(i, int) or i < 0:
@@ -1203,6 +1198,8 @@ class Engine:
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
         kw: dict[str, Any] = dict(tokenize=tokenize, add_generation_prompt=add_prompt, reasoning_effort=effort)
+        if getattr(self, "fmt", None) in ("lamq", "opgraph-packed-1", "turbo4-packed-1"):
+            kw["enable_thinking"] = effort != "none"
         if tools:
             kw["tools"] = tools
         try:
@@ -1219,8 +1216,14 @@ class Engine:
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
         images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
+        fmt = getattr(self, "fmt", "inkling2-packed")
+        render_text = fmt in ("lamq", "opgraph-packed-1", "turbo4-packed-1")
         enc, effort, tool_names = self._apply_template(dict(req, add_generation_prompt=True),
-                                                       tokenize=True, guard=True, images=images)
+                                                       tokenize=not render_text, guard=True, images=images)
+        starts_in_think = False
+        if render_text:
+            starts_in_think = enc.rstrip().endswith("<think>")
+            enc = self.tokenize(enc)
         if isinstance(enc, dict) or hasattr(enc, "input_ids"):
             enc = enc["input_ids"]
         ids = [int(x) for x in enc]
@@ -1237,7 +1240,14 @@ class Engine:
         max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
         if max_tokens is None:
             max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
-        vocab_size = self.m.config.vocab_size if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1" else self.m.lm_head.order_mx.size
+        top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
+        seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
+        if fmt == "qwen4-packed-1":
+            top_k = min(top_k, self.m.config.vocab_size)
+        elif fmt == "inkling2-packed":
+            top_k = min(top_k, self.m.lm_head.order_mx.size)
+        elif top_k or seed is not None:
+            raise RequestError(400, "top_k and seed are unavailable for this MLX model")
         return {
             "ids": ids,
             "effort": effort,
@@ -1245,9 +1255,9 @@ class Engine:
             "max_tokens": min(max_tokens, ctx - len(ids)),
             "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
             "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
-            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
-            "seed": _number(req, "seed", getattr(self.args, "seed", None),
-                            low=-(1 << 63), high=(1 << 64) - 1, integer=True),
+            "top_k": top_k,
+            "seed": seed,
+            "starts_in_think": starts_in_think,
             "use_cache": vision is None and req.get("cache_prompt", True) is not False,
             "vision": vision,
         }
@@ -1358,7 +1368,7 @@ class Engine:
                 job["tool_names"],
                 starts_in_think=(job["effort"] != "off"),
             )
-        else:
+        elif getattr(self, "fmt", "inkling2-packed") == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
             common = dict(max_tokens=job["max_tokens"], eos_ids={self.ids["eos"]}, temp=job["temp"], top_p=job["top_p"],
@@ -1369,6 +1379,10 @@ class Engine:
             else:
                 gen = stream_serial(self.m, ids, **common)
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
+        else:
+            gen = self.rt._token_batches(ids, max_tokens=job["max_tokens"], temp=job["temp"], top_p=job["top_p"],
+                                         eos_ids=self.eos_ids, stats_out=stats, prefill_chunk=self.args.prefill_chunk)
+            parser = Qwen4OutputParser(self.hf, self.eos_ids, job["tool_names"], starts_in_think=job["starts_in_think"])
         n_gen, finish, last_check = 0, None, time.perf_counter()
         try:
             for chunk in gen:
@@ -2115,9 +2129,10 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
 
 
 def add_serve_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("model", help="packed Inkling-2-Mini or Qwen4 directory or Hugging Face repo ID")
+    p.add_argument("model", help="packed model directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
     add_drafter_args(p)
+    add_lora_args(p)
     p.add_argument(
         "--codec",
         choices=("full", "latin"),
@@ -2164,6 +2179,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
 
 def serve(args: argparse.Namespace) -> int:
     validate_draft_args(args)
+    validate_lora_args(args)
     api_key = os.environ.get("LAMQ_API_KEY")
     loopback = _is_loopback(args.host)
     if not loopback and not api_key:
@@ -2190,6 +2206,11 @@ def serve(args: argparse.Namespace) -> int:
     if not loopback or api_key:
         args.prompt_cache = 0
         args.prompt_cache_dir = None
+    elif getattr(args, "adapter", None) and getattr(args, "prompt_cache_dir", None):
+        # Persistent cache keys only identify the base model. An adapter changes its KV states.
+        log("using in-memory prompt caching because --adapter changes the model's cached states")
+        args.prompt_cache = args.prompt_cache or 2
+        args.prompt_cache_dir = None
     model_id = args.model_id or str(args.model).rstrip("/").split("/")[-1]
     with closing(engine_class(args)) as engine:
         handler = make_handler(engine, model_id, api_key=api_key, loopback=loopback, ui=args.ui)
@@ -2213,7 +2234,7 @@ def serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None, *, default_device: str = "mlx") -> int:
-    p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed Inkling-2-Mini and Qwen4 models.")
+    p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed models.")
     add_serve_args(p)
     p.set_defaults(device=default_device)
     try:

@@ -49,7 +49,7 @@ turbo4-cuda = [
 lamq = "runtime_mlx.cli:main"
 
 [tool.setuptools]
-py-modules = ["compiler_artifact"]
+py-modules = ["compiler_artifact", "fast_delta"]
 packages = ["runtime_mlx", "runtime_mlx.strategies", "runtime_mlx.inkling", "runtime_mlx.turbo4", "runtime_mlx.qwen4", "runtime_cuda", "runtime_cuda.inkling", "runtime_cuda.inkling_cuda", "runtime_cuda.turbo4", "runtime_cuda.qwen4", "opgraph"]
 
 [tool.setuptools.package-data]
