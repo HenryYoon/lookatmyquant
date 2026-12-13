@@ -739,12 +739,29 @@ def compute_qwen4_ngram_ids_np(
     return full, new_ctx
 
 
+class GpuPromoteBudget:
+    """Shared byte budget for keeping cold flash experts resident on the GPU after their first use."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = int(max_bytes)
+        self.used = 0
+        self.count = 0
+
+    def take(self, nbytes: int) -> bool:
+        if self.used + nbytes > self.max_bytes:
+            return False
+        self.used += nbytes
+        self.count += 1
+        return True
+
+
 class ColdExpertBlobStore:
     """Thread-safe 4096B-aligned `pread` + bounded LRU cache for Stage 5 / Stage 6 cold flash experts."""
 
     def __init__(self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024):
         self.dir = Path(packed_dir)
         self.max_cache_bytes = int(max_cache_bytes)
+        self.gpu_promote: GpuPromoteBudget | None = None
         self._lock = Lock()
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()

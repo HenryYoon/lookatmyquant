@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 import weakref
@@ -38,6 +39,7 @@ from ..inkling.formats import (
 )
 from .codec import (
     ColdExpertBlobStore,
+    GpuPromoteBudget,
     ID_TO_FMT,
     PLETableReader,
     Qwen4Config,
@@ -578,6 +580,7 @@ class PackedQwen4MoE:
         self.device = device
         self.luts = luts
         self.cold_store = cold_store
+        self._promoted: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
         self.is_split = bool(layer_meta.get("is_split", False))
         pref = prefix or f"model.language_model.layers.{layer_idx}"
 
@@ -763,43 +766,58 @@ class PackedQwen4MoE:
                 s_in=ds["s_in"][d_sl], s_out=ds["s_out"][d_sl] if "s_out" in ds else None,
             )
 
-        assert self.cold_store is not None
-        raw = self.cold_store.get_expert_raw(self.layer_idx, e)
-        gu_d, dn_d = raw["gu"], raw["dn"]
+        gu_d, dn_d = self._cold_expert_device(e, gf, df)
         if gf == "nvfp4r":
             gu_out = _packed_matvec_or_matmul(
-                x_e, "nvfp4r",
-                torch.from_numpy(gu_d["codes"]).to(self.device), None, None, 2 * self.I, self.H,
-                block_scales=torch.from_numpy(gu_d["block_scales"]).to(self.device),
-                outer=torch.from_numpy(gu_d["outer"]).to(self.device),
-                s_blk=torch.from_numpy(gu_d["s_blk"]).to(self.device),
+                x_e, "nvfp4r", gu_d["codes"], None, None, 2 * self.I, self.H,
+                block_scales=gu_d["block_scales"], outer=gu_d["outer"], s_blk=gu_d["s_blk"],
             )
         else:
-            c_t = torch.from_numpy(gu_d["codes"]).to(self.device)
-            s_t = torch.from_numpy(gu_d["scales"]).to(self.device)
-            so_t = self._output_signs("gu", gf, gu_d.get("s_out_bits"), 2 * self.I)
             gu_out = _packed_matvec_or_matmul(
-                xr_gu, gf, c_t, s_t, self.gu_luts[gf], 2 * self.I, self.H,
-                s_out=so_t, pre_rotated=True,
+                xr_gu, gf, gu_d["codes"], gu_d["scales"], self.gu_luts[gf], 2 * self.I, self.H,
+                s_out=gu_d["s_out"], pre_rotated=True,
             ).to(x_e.dtype)
         gate, up = gu_out.chunk(2, dim=-1)
         mid = F.silu(gate) * up
         if df == "nvfp4r":
             return _packed_matvec_or_matmul(
-                mid, "nvfp4r",
-                torch.from_numpy(dn_d["codes"]).to(self.device), None, None, self.H, self.I,
-                block_scales=torch.from_numpy(dn_d["block_scales"]).to(self.device),
-                outer=torch.from_numpy(dn_d["outer"]).to(self.device),
-                s_blk=torch.from_numpy(dn_d["s_blk"]).to(self.device),
+                mid, "nvfp4r", dn_d["codes"], None, None, self.H, self.I,
+                block_scales=dn_d["block_scales"], outer=dn_d["outer"], s_blk=dn_d["s_blk"],
             )
         return _packed_matvec_or_matmul(
-            mid, df,
-            torch.from_numpy(dn_d["codes"]).to(self.device),
-            torch.from_numpy(dn_d["scales"]).to(self.device),
-            self.dn_luts[df], self.H, self.I,
-            s_in=torch.from_numpy(unpack_signs_np(dn_d["s_in_bits"], self.I)).to(device=self.device, dtype=torch.float32),
-            s_out=self._output_signs("dn", df, dn_d.get("s_out_bits"), self.H),
+            mid, df, dn_d["codes"], dn_d["scales"], self.dn_luts[df], self.H, self.I,
+            s_in=dn_d["s_in"], s_out=dn_d["s_out"],
         )
+
+    def _cold_expert_device(self, e: int, gf: str, df: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Device tensors for a cold flash expert. Kept on the GPU while the shared promotion budget lasts."""
+        promoted = self._promoted.get(e)
+        if promoted is not None:
+            return promoted
+        assert self.cold_store is not None
+        raw = self.cold_store.get_expert_raw(self.layer_idx, e)
+        dev = self.device
+
+        def _side(d: dict[str, Any], fmt: str, side: str, width: int) -> dict[str, Any]:
+            out: dict[str, Any] = {"codes": torch.from_numpy(d["codes"]).to(dev)}
+            if fmt == "nvfp4r":
+                out["block_scales"] = torch.from_numpy(d["block_scales"]).to(dev)
+                out["outer"] = torch.from_numpy(d["outer"]).to(dev)
+                out["s_blk"] = torch.from_numpy(d["s_blk"]).to(dev)
+                return out
+            out["scales"] = torch.from_numpy(d["scales"]).to(dev)
+            out["s_out"] = self._output_signs(side, fmt, d.get("s_out_bits"), width)
+            if side == "dn":
+                out["s_in"] = torch.from_numpy(unpack_signs_np(d["s_in_bits"], self.I)).to(device=dev, dtype=torch.float32)
+            return out
+
+        pair = (_side(raw["gu"], gf, "gu", 2 * self.I), _side(raw["dn"], df, "dn", self.H))
+        budget = self.cold_store.gpu_promote
+        if budget is not None:
+            nbytes = sum(t.numel() * t.element_size() for d in pair for t in d.values() if isinstance(t, torch.Tensor))
+            if budget.take(nbytes):
+                self._promoted[e] = pair
+        return pair
 
     def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
         B, T, H = hidden_states.shape
@@ -1796,6 +1814,7 @@ class Qwen4CUDAModel:
         device: str | torch.device = "cuda",
         router_mode: str | None = None,
         cold_cache_mb: int = 256,
+        gpu_expert_mb: int | str | None = None,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
@@ -1848,6 +1867,8 @@ class Qwen4CUDAModel:
                     ple_reader=self.ple_reader, cold_store=self.cold_store,
                 ))
                 del lt
+            if self.cold_store is not None:
+                self.cold_store.gpu_promote = self._gpu_promote_budget(gpu_expert_mb)
             # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
             self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
 
@@ -1864,6 +1885,18 @@ class Qwen4CUDAModel:
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+    def _gpu_promote_budget(self, gpu_expert_mb: int | str | None) -> GpuPromoteBudget | None:
+        """Split packs only: VRAM kept for cold experts after first use. uto leaves 2 GiB free."""
+        value = gpu_expert_mb if gpu_expert_mb is not None else os.environ.get("LAMQ_QWEN4_GPU_EXPERT_MB", "0")
+        if self.device.type != "cuda":
+            return None
+        if str(value).strip().lower() == "auto":
+            free, _ = torch.cuda.mem_get_info(self.device)
+            nbytes = free - 2 * 1024 ** 3
+        else:
+            nbytes = int(float(value) * 1024 * 1024)
+        return GpuPromoteBudget(nbytes) if nbytes > 0 else None
 
     def _ensure_rope(self, needed: int) -> None:
         if needed <= self._rope_len:
