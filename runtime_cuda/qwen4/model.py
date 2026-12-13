@@ -559,6 +559,59 @@ class PackedQwen4LMHead:
         return logits.reshape(*orig, self.V)
 
 
+class PinnedArena:
+    """Page-locked host memory handed out from fixed power-of-two chunks.
+
+    PyTorch's pinned allocator rounds each request up to a power of two, so thousands of odd-sized slabs would
+    waste up to half of what they reserve. Sub-allocating from exact power-of-two chunks avoids that."""
+
+    ALIGN = 256
+
+    def __init__(self, chunk_bytes: int = 256 << 20):
+        assert chunk_bytes & (chunk_bytes - 1) == 0, "chunk size must be a power of two"
+        self.chunk_bytes = int(chunk_bytes)
+        self.chunks: list[torch.Tensor] = []
+        self._cur: torch.Tensor | None = None
+        self._used = 0
+        self.allocated = 0
+
+    def empty(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        if nbytes > self.chunk_bytes // 4:
+            buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+            self.chunks.append(buf)
+        else:
+            start = -(-self._used // self.ALIGN) * self.ALIGN
+            if self._cur is None or start + nbytes > self.chunk_bytes:
+                self._cur = torch.empty(self.chunk_bytes, dtype=torch.uint8, pin_memory=True)
+                self.chunks.append(self._cur)
+                start = 0
+            buf = self._cur[start:start + nbytes]
+            self._used = start + nbytes
+        self.allocated += nbytes
+        return buf.view(dtype).view(shape)
+
+    @property
+    def reserved(self) -> int:
+        return sum(c.numel() for c in self.chunks)
+
+
+class _SplitMoESide:
+    """One side (gate-up or down) of a split pack's MoE as two fused launches into one output: resident hot slabs,
+    then cold slabs held in VRAM or mapped pinned host memory. Each launch skips experts it does not own."""
+
+    def __init__(self, parts: list[Any], m: int):
+        self.parts = parts
+        self.m = m
+
+    def __call__(self, x: torch.Tensor, eids: torch.Tensor, x_div: int, out: torch.Tensor | None = None,
+                 x_raw: torch.Tensor | None = None) -> torch.Tensor:
+        y = out if out is not None else torch.zeros(eids.numel(), self.m, dtype=torch.float32, device=x.device)
+        for part in self.parts:
+            part(x, eids, x_div, out=y, x_raw=x_raw)
+        return y
+
+
 class PackedQwen4MoE:
     """256-expert MoE + gated shared expert with zero-sync fused `MoESideGEMV` on whole-RAM CUDA builds."""
 
@@ -723,6 +776,108 @@ class PackedQwen4MoE:
             self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_s_blk_all, self._dn_out_mask, self._dn_has_nv,
         ) = _build_side(self.dn_slabs, self.dn_luts, dn_non_nv, self.dn_fmt, self.dn_slot, self.H, self.I, has_s_in=True)
         self._fast_moe = True
+
+    def cold_resident_supported(self, cold: dict[int, dict[str, Any]]) -> bool:
+        """Whether the fused split path can serve this layer: trellis formats only, at most eight per launch."""
+        from ..inkling.gemv import MoESideGEMV
+
+        if self.device.type != "cuda" or not self.is_split:
+            return False
+        for side, width in (("gu", self.H), ("dn", self.I)):
+            hot = list(self.gu_slabs if side == "gu" else self.dn_slabs)
+            cold_fmts = {rec[f"{side}_fmt"] for rec in cold.values()}
+            if len(hot) > MoESideGEMV.MAX_SLABS or len(cold_fmts) > MoESideGEMV.MAX_SLABS:
+                return False
+            if not all(_can_use_dense_stage(f, width, self.device) for f in [*hot, *cold_fmts]):
+                return False
+        return True
+
+    def make_cold_resident(self, cold: dict[int, dict[str, Any]], arena: PinnedArena | None) -> int:
+        """Hold every cold expert of this split layer in VRAM (`arena` None) or mapped pinned host memory, and serve
+        the layer with the zero-sync fused MoE. Returns the bytes placed."""
+        from ..inkling.gemv import MoESideGEMV
+
+        dev = self.device
+        placed = 0
+
+        def _store(arrays: list[np.ndarray]) -> torch.Tensor:
+            nonlocal placed
+            shape = (len(arrays), *arrays[0].shape)
+            dtype = torch.from_numpy(arrays[0][:0].copy()).dtype
+            if arena is None:
+                t = torch.from_numpy(np.stack(arrays)).to(dev)
+            else:
+                t = arena.empty(shape, dtype)
+                for i, a in enumerate(arrays):
+                    t[i].copy_(torch.from_numpy(a))
+            placed += t.numel() * t.element_size()
+            return t
+
+        def _codes(t: torch.Tensor) -> torch.Tensor:
+            return t.view(torch.int32) if t.dtype == torch.uint8 else t
+
+        def _build(side: str, slabs: dict[str, dict[str, torch.Tensor]], luts, fmt_arr, slot_arr, m: int, n: int):
+            E = self.E
+            hot_fmts = list(slabs)
+            cold_groups: dict[str, list[int]] = {}
+            for e in sorted(cold):
+                cold_groups.setdefault(cold[e][f"{side}_fmt"], []).append(e)
+            hot_of, hot_loc = np.full(E, -1, np.int32), np.zeros(E, np.int32)
+            cold_of, cold_loc = np.full(E, -1, np.int32), np.zeros(E, np.int32)
+            s_out_rows: dict[int, torch.Tensor] = {}
+            s_in_all = torch.ones((E, n), dtype=torch.float32, device=dev) if side == "dn" else None
+
+            for e in range(E):
+                if int(slot_arr[e]) < 0:
+                    continue
+                f = ID_TO_FMT[int(fmt_arr[e])]
+                hot_of[e], hot_loc[e] = hot_fmts.index(f), int(slot_arr[e])
+                if "s_out" in slabs[f]:
+                    s_out_rows[e] = slabs[f]["s_out"][int(slot_arr[e])]
+                if s_in_all is not None:
+                    s_in_all[e] = slabs[f]["s_in"][int(slot_arr[e])]
+
+            cold_slabs = []
+            for j, (f, eids) in enumerate(cold_groups.items()):
+                recs = [cold[e][side] for e in eids]
+                codes = _store([r["codes"] for r in recs])
+                scales = _store([r["scales"] for r in recs])
+                cold_slabs.append((f, _codes(codes), scales, luts[f]))
+                for i, e in enumerate(eids):
+                    cold_of[e], cold_loc[e] = j, i
+                    signs = self._output_signs(side, f, recs[i].get("s_out_bits"), m)
+                    if signs is not None:
+                        s_out_rows[e] = signs
+                    if s_in_all is not None:
+                        s_in_all[e] = torch.from_numpy(unpack_signs_np(recs[i]["s_in_bits"], n)).to(dev)
+
+            parts = []
+            for group, of, loc in (
+                ([(f, _codes(slabs[f]["codes"]), slabs[f]["scales"], luts[f]) for f in hot_fmts], hot_of, hot_loc),
+                (cold_slabs, cold_of, cold_loc),
+            ):
+                if group:
+                    parts.append(MoESideGEMV(group, torch.from_numpy(of).to(dev), torch.from_numpy(loc).to(dev), m, n))
+            s_out_all = out_mask = None
+            if s_out_rows:
+                s_out_all = torch.ones((E, m), dtype=torch.float32, device=dev)
+                for e, row in s_out_rows.items():
+                    s_out_all[e] = row
+                if len(s_out_rows) < E:
+                    rotated = np.zeros(E, dtype=bool)
+                    rotated[list(s_out_rows)] = True
+                    out_mask = torch.from_numpy(rotated).to(dev)
+            return _SplitMoESide(parts, m), s_out_all, s_in_all, out_mask
+
+        self._gu_side, self._gu_s_out_all, _, self._gu_out_mask = _build(
+            "gu", self.gu_slabs, self.gu_luts, self.gu_fmt, self.gu_slot, 2 * self.I, self.H)
+        self._dn_side, self._dn_s_out_all, self._dn_s_in_all, self._dn_out_mask = _build(
+            "dn", self.dn_slabs, self.dn_luts, self.dn_fmt, self.dn_slot, self.H, self.I)
+        self._gu_has_nv = self._dn_has_nv = False
+        self._gu_s_blk_all = self._dn_s_blk_all = None
+        self._promoted.clear()
+        self._fast_moe = True
+        return placed
 
     @staticmethod
     def _rotate_expert_output(y: torch.Tensor, eids: torch.Tensor, signs: torch.Tensor | None,
@@ -1815,6 +1970,7 @@ class Qwen4CUDAModel:
         router_mode: str | None = None,
         cold_cache_mb: int = 256,
         gpu_expert_mb: int | str | None = None,
+        cold_experts: str | None = None,
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
@@ -1867,8 +2023,13 @@ class Qwen4CUDAModel:
                     ple_reader=self.ple_reader, cold_store=self.cold_store,
                 ))
                 del lt
+            self.cold_pinned: PinnedArena | None = None
             if self.cold_store is not None:
-                self.cold_store.gpu_promote = self._gpu_promote_budget(gpu_expert_mb)
+                budget = self._gpu_promote_budget(gpu_expert_mb)
+                if self._cold_experts_mode(cold_experts) == "resident":
+                    self._load_cold_resident(budget)
+                else:
+                    self.cold_store.gpu_promote = budget
             # Unsupported expert layouts select routes on the CPU, including in whole-RAM packs.
             self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
 
@@ -1885,6 +2046,42 @@ class Qwen4CUDAModel:
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+    def _cold_experts_mode(self, cold_experts: str | None) -> str:
+        mode = (cold_experts or os.environ.get("LAMQ_QWEN4_COLD_EXPERTS", "disk")).strip().lower()
+        if mode not in ("disk", "resident"):
+            raise ValueError(f"cold_experts must be 'disk' or 'resident', not {mode!r}")
+        return mode
+
+    def _load_cold_resident(self, budget: GpuPromoteBudget | None) -> None:
+        """Read every cold expert once at load time. Whole layers go to VRAM while the budget lasts and the rest to
+        mapped pinned host memory, so split decode runs the fused MoE and CUDA graphs with no reads from disk."""
+        assert self.cold_store is not None
+        host_ok = probe_cuda_uva(self.device)
+        arena = PinnedArena() if host_ok else None
+        gpu_bytes = host_bytes = 0
+        t0 = time.perf_counter()
+        for layer in self.layers:
+            mlp = layer.mlp
+            cold = self.cold_store.read_layer(layer.layer_idx)
+            if not mlp.cold_resident_supported(cold):
+                print(f"[qwen4] layer {layer.layer_idx}: cold experts stay on disk (unsupported expert format)",
+                      file=sys.stderr)
+                continue
+            need = sum(a.nbytes for rec in cold.values() for side in ("gu", "dn")
+                       for k, a in rec[side].items() if k in ("codes", "scales"))
+            if budget is not None and budget.take(need):
+                gpu_bytes += mlp.make_cold_resident(cold, None)
+            elif arena is not None:
+                host_bytes += mlp.make_cold_resident(cold, arena)
+            else:
+                print(f"[qwen4] layer {layer.layer_idx}: cold experts stay on disk (no VRAM budget left and this "
+                      "device cannot map pinned host memory)", file=sys.stderr)
+            del cold
+        self.cold_pinned = arena
+        print(f"[qwen4] resident cold experts: {gpu_bytes / 2**30:.2f} GiB VRAM, {host_bytes / 2**30:.2f} GiB pinned "
+              f"host ({(arena.reserved if arena else 0) / 2**30:.2f} GiB reserved) in {time.perf_counter() - t0:.1f}s",
+              file=sys.stderr)
 
     def _gpu_promote_budget(self, gpu_expert_mb: int | str | None) -> GpuPromoteBudget | None:
         """Split packs only: VRAM kept for cold experts after first use. uto leaves 2 GiB free."""
@@ -1946,7 +2143,8 @@ class Qwen4CUDAModel:
                 raise ValueError(f"Unknown router mode {mode!r} for a whole Qwen4 pack. Available mode: stock")
             return
         for layer, weight in zip(self.layers, self._split_routers.for_mode(mode)):
-            layer.mlp.router_w = weight.to(device=self.device, dtype=torch.float32).contiguous()
+            # In place: captured CUDA graphs keep reading this tensor.
+            layer.mlp.router_w.copy_(weight.to(device=self.device, dtype=torch.float32))
         self.active_router_mode = mode
 
     def close(self) -> None:
@@ -2099,7 +2297,6 @@ class Qwen4CUDAModel:
         can_graph = (
             use_cuda_graph
             and self.device.type == "cuda"
-            and (not self.is_split)
             and self._graph_safe_experts
             and cache is not None
             and (cache.kv_mode != "host_q8" or cache.uses_uva_host)

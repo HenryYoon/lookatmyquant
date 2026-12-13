@@ -63,6 +63,10 @@ At 131,072 tokens the `host_q8` group index occupies 80 MiB of GPU memory. With 
 
 `lamq serve MODEL --device cuda --context 131072 --global-kv auto --prompt-cache 2` sets a 131,072-token request limit and keeps two prompt-prefix snapshots for repeated local requests. The MLX runtime supports the same chunk and prompt-cache flags with `bf16`, `q8_0`, or `q4_0` storage.
 
+### Qwen4 split packs on desktop GPUs
+
+By default the 3.5 GB and 5.3 GB splits read cold experts from disk per token and run each routed expert separately, which keeps resident memory low but decodes at about 1 token per second. On a machine with spare host RAM, set `LAMQ_QWEN4_COLD_EXPERTS=resident` before loading. All cold experts are then read once at load time. Whole layers go to VRAM while the `LAMQ_QWEN4_GPU_EXPERT_MB` budget lasts (a number of MiB, or `auto` for free VRAM minus 2 GiB; default `0`). The rest go to mapped pinned host memory (8.9 GiB for the 5.3 GB split), which the GPU reads over UVA. Decode then uses the same zero-sync fused MoE and CUDA graphs as whole packs. On an RTX 3060 12 GB, the 5.3 GB split decodes at 5.4 tok/s with no VRAM budget (5.3 GB peak) and 14.3 tok/s with `auto` (9.9 GB peak), compared with 0.82 tok/s from disk. Without the variable, `LAMQ_QWEN4_GPU_EXPERT_MB` keeps cold experts in VRAM after their first use.
+
 ### Qwen4-35B-A3B native speculative decoding (`--mtp`) and vision (`--image`)
 
 Whole Qwen4 models automatically load their manifest-declared native multi-token prediction (`MTP`) head (`373.6 MB` packed `rtr3`, sharing the target model's embedding and output head) with CUDA-graphed `T=1` draft steps and `T <= 6` verification + rollback. Pass `--no-mtp` (Python: `drafter=False`) to run the target alone, or `--mtp` on 3.5 GB / 5.3 GB mobile splits to opt in. Speculative decoding runs exact lossless rejection sampling for both greedy (`--temp 0`) and sampled decoding (`--temp 1.0 --top-p 0.95 --top-k 20` with optional `--seed`).

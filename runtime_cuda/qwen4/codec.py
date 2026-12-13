@@ -755,6 +755,23 @@ class GpuPromoteBudget:
         return True
 
 
+_COLD_DTYPES = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
+                "float16": np.float16, "float32": np.float32}
+
+
+def _parse_cold_expert(entry: dict[str, Any], raw, base: int, *, copy: bool = True) -> tuple[dict[str, Any], int]:
+    """Split one cold expert record into named arrays. Returns the record and its payload size."""
+    parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
+    pos = 0
+    for part in entry["parts"]:
+        nb = part["nbytes"]
+        dt = _COLD_DTYPES[part["dtype"]]
+        arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=base + pos).reshape(part["shape"])
+        parsed[part["side"]][part["name"]] = arr.copy() if copy else arr
+        pos += nb
+    return parsed, pos
+
+
 class ColdExpertBlobStore:
     """Thread-safe 4096B-aligned `pread` + bounded LRU cache for Stage 5 / Stage 6 cold flash experts."""
 
@@ -790,6 +807,17 @@ class ColdExpertBlobStore:
             self._cache.clear()
             self.cur_bytes = 0
 
+    def read_layer(self, layer_idx: int) -> dict[int, dict[str, Any]]:
+        """Every cold expert of one layer from a single sequential read. Arrays are views into that read."""
+        index = self._index.get(layer_idx, {})
+        if not index:
+            return {}
+        end = max(v["offset"] + v["nbytes"] for v in index.values())
+        with self._lock:
+            raw = _pread_exact(self._fds[layer_idx], end, 0)
+            self.bytes_read += len(raw)
+        return {e: _parse_cold_expert(v, raw, v["offset"], copy=False)[0] for e, v in index.items()}
+
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
         with self._lock:
@@ -807,17 +835,7 @@ class ColdExpertBlobStore:
         entry = self._index[layer_idx][expert_id]
         raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
         self.bytes_read += len(raw)
-
-        parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
-        pos = 0
-        dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
-                     "float16": np.float16, "float32": np.float32}
-        for part in entry["parts"]:
-            nb = part["nbytes"]
-            dt = dtype_map[part["dtype"]]
-            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos).reshape(part["shape"]).copy()
-            parsed[part["side"]][part["name"]] = arr
-            pos += nb
+        parsed, pos = _parse_cold_expert(entry, raw, 0)
 
         if pos > self.max_cache_bytes:
             return parsed
