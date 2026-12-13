@@ -19,6 +19,7 @@ from contextlib import closing, contextmanager, redirect_stdout
 from functools import partial
 
 from runtime_cuda.cli import (
+    PREFILL_CHUNK_HELP,
     add_benchmark_command, add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args,
     cuda_open_kwargs, qwen4_load_kwargs, stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
 )
@@ -62,7 +63,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--top-k", type=int, default=0, help="sampling vocabulary limit (0 uses all tokens)")
     parser.add_argument(
         "--prefill-chunk", type=int,
-        help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
+        help=PREFILL_CHUNK_HELP,
     )
     parser.add_argument(
         "--global-kv",
@@ -153,6 +154,8 @@ def _format_stats(last) -> str:
                      f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
                      f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
     stats = last.stats or {}
+    if stats.get("global_kv_mode") not in (None, "fp16"):
+        parts.append(f"kv={stats['global_kv_mode']}")
     if "memory_preset" in stats:
         parts.append(f"preset={stats['memory_preset']}")
         peak = stats.get("mlx_peak_gb", stats.get("peak_gb"))

@@ -16,6 +16,7 @@ Semantics (transformers `eager_attention_forward` + MLX `_gqa_sdpa_sinks`):
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
@@ -823,7 +824,7 @@ def prefill_attention_kv_lm(
 # ----------------------------------------------------------------------------- Two-Tier K2V1 + Q8_0 Offloading Kernels
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["L"])
 def _k2_lookahead_stats_kernel(
     Q, K_BUF, K_SC, K_LUT, RHT_S,
     PM, PL,
@@ -872,7 +873,7 @@ def _k2_lookahead_stats_kernel(
     tl.store(PL + o, l_i)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["L"])
 def _k2_lookahead_pos_prob_kernel(
     Q_ROT, K_BUF, K_SC, K_LUT, HEAD_M, HEAD_INV_L, POS_PROB,
     stride_kb_h, stride_kb_t, stride_ks_h, stride_ks_t,
@@ -1083,23 +1084,29 @@ def prefill_attention_q8_slab_online(
 
 
 def merge_q8_prefill_slabs_cuda(
-    slabs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    slabs: Iterable[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     sink: torch.Tensor,
 ) -> torch.Tensor:
     """Merge online `(m, l, o)` outputs from streamed `q8_0` prefill slabs with learned `sink [T, H]`."""
+    # Start with the learned sink and fold in each partial softmax as it
+    # arrives. Retaining every [T, heads, dim] partial costs 24 MiB/slab at 2K.
     m_all = sink.float()
-    for ms, ls, _ in slabs:
-        m_all = torch.maximum(m_all, torch.where(ls > 0.0, ms, torch.full_like(ms, -1e30)))
-    l_all = torch.exp(sink.float() - m_all)
-    o_all = torch.zeros_like(slabs[0][2])
+    l_all = torch.ones_like(m_all)
+    o_all = None
     for ms, ls, os_t in slabs:
-        sc = torch.where(ls > 0.0, torch.exp(ms - m_all), torch.zeros_like(ms))
-        l_all = l_all + ls * sc
-        o_all = o_all + os_t * sc[:, :, None]
+        new_max = torch.maximum(m_all, torch.where(ls > 0.0, ms, -1e30))
+        old = torch.exp(m_all - new_max)
+        sc = torch.where(ls > 0.0, torch.exp(ms - new_max), 0.0)
+        l_all = l_all * old + ls * sc
+        if o_all is None:
+            o_all = os_t * sc[:, :, None]
+        else:
+            o_all.mul_(old[:, :, None]).addcmul_(os_t, sc[:, :, None])
+        m_all = new_max
     return o_all / l_all[:, :, None]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N_LRU", "KV_LEN"])
 def _k2v1_lru_exact_split_kernel(
     Q, LRU_KV, LRU_SC, LRU_POS,
     REL, PROJ, BASE_POS, TREE_DEPTH, TREE_ANC,
@@ -1205,7 +1212,7 @@ def _k2v1_lru_exact_split_kernel(
     tl.store(PACC + o[:, None] * D + d[None, :], acc)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["KV_LEN"])
 def _k2v1_tail_split_kernel(
     Q, K_BUF, K_SC, K_LUT, V_BUF, V_SC, V_LUT, RHT_S, POS_TO_LRU,
     REL, PROJ, BASE_POS, TREE_DEPTH, TREE_ANC,

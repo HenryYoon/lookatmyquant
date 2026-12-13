@@ -131,8 +131,12 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
             raise ValueError("Stacked Inkling requires --engine auto or triton on CUDA")
         if eff_codec != "full":
             raise ValueError("--codec latin is unavailable for stacked Inkling")
-        if selected_kv not in (None, "auto", "fp16"):
-            raise ValueError("Stacked Inkling on CUDA supports --global-kv auto or fp16")
+        from .inkling.kv_policy import _default_global_kv_mode
+
+        try:
+            _default_global_kv_mode(selected_kv)
+        except ValueError as exc:
+            raise ValueError(f"--global-kv: {exc}") from exc
         if device == "cpu":
             raise ValueError("Stacked Inkling requires a CUDA device")
         if router_mode is not None or ple_ram_mb or ple_table is not None:
@@ -148,7 +152,7 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
         tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
         ensure_chat_template(tokenizer)
         eng = Inkling2StackedCUDA(
-            path, device=f"cuda:{ordinal}", hot_fraction=preset["hot_fraction"],
+            path, device=f"cuda:{ordinal}", hot_fraction=preset["hot_fraction"], global_kv_mode=selected_kv,
             vram_cache_bytes=preset["cache_bytes"], cpu_cache_bytes=preset["cpu_cache_bytes"],
             cpu_cold_compute=preset["cpu_cold_compute"], head_topk=preset["head_topk"],
             prefetch=preset["prefetch"], gate_kind=preset["gate_kind"], gate_value=preset["gate_value"],
@@ -524,8 +528,8 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         raise ValueError("DSpark block size must be at least two")
     if drafter is not None and model.engine not in ("native", "qwen4"):
         raise ValueError("DSpark currently requires the native CUDA engine")
-    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4", "lamq_torch"):
-        raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, LAMQ or opgraph model")
+    if prefill_chunk not in (None, -1) and model.engine not in ("qwen4", "turbo4", "lamq_torch", "inkling_stacked"):
+        raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, stacked Inkling, LAMQ or opgraph model")
     eos = set(eos_ids)
     stats = {} if stats_out is None else stats_out
     if model.engine == "lamq_torch":
@@ -539,6 +543,7 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         tokens = stream_stacked_cuda(
             model.target, ids, max_tokens=max_tokens, eos_ids=eos, blocked_token=blocked_token,
             temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
+            prefill_chunk=prefill_chunk,
         )
     elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(

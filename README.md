@@ -81,6 +81,8 @@ lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB --device cu
 
 Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all` (pin all base and residual experts in memory), or `d24` (25% pinned plus a 1.0 GB cache under the 90% energy-cover gate). Larger caches reduce repeated reads. The context and temporary buffers also use memory.
 
+For long prompts, v0.8.4 groups tokens by expert so each layer visit can load an expert once per chunk. On MLX, `--global-kv auto` uses `fp16`. Choose `--global-kv k2v1` to keep the 8-bit key and value cache in memory or `--global-kv k2v1_disk` to store it on disk. On CUDA, `--global-kv auto` chooses `k2v1` if `fp16` would leave less than 1.5 GiB of GPU memory free. Both backends choose 512 to 2,048 prompt tokens per chunk by default. Set `--prefill-chunk N` to override the size.
+
 Use `--cache-mb` to size the expert cache and `--hot-fraction` to keep a fraction of base experts in memory. `--head-topk` sets how many candidate tokens get a second scoring pass (default 2,048). `--no-prefetch` turns off advance reads. On CUDA, `--cpu-cache-mb` sets the host memory budget and `--cpu-cold-compute` lets the CPU run experts missing from GPU memory.
 
 ### Sovereign (Inkling-2-Mini, 12.8 GB)

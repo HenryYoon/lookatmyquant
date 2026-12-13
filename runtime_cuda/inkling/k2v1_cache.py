@@ -327,6 +327,18 @@ class CudaK2V1Slot:
         assert self.lru_pos_gpu is not None and self.pos_to_lru_gpu is not None
         self._tick += 1
 
+        # Until the first eviction, append-only decode has an identity map.
+        # Do not build and transfer three CPU index arrays for a single row.
+        if T == 1 and start == self.n_lru_used and start < self.lru_slots and self.pos_to_lru_np[start] < 0:
+            self.lru_kv[start].copy_(q8_kv[0])
+            self.lru_sc[start].copy_(q8_sc[0])
+            self.lru_pos_np[start] = self.pos_to_lru_np[start] = start
+            self.lru_tick_np[start] = self._tick
+            self.lru_pos_gpu[start].fill_(start)
+            self.pos_to_lru_gpu[start].fill_(start)
+            self.n_lru_used = need
+            return
+
         sink_end = min(self.n_sinks, need)
         if start < sink_end:
             n_s = sink_end - start

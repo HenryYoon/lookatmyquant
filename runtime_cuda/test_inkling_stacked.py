@@ -819,6 +819,7 @@ def test_release_cuda_contract():
     for name, count, kwargs in (
         ("DenseStageGEMV", 2, ["x_rows", "split_k"]),
         ("packed_gemv", 7, ["expert_ids", "x_div"]),
+        ("packed_matmul", 6, ["levels", "lut"]),
         ("rtr_multitable", 3, []),
         ("rht", 3, []),
         ("block_attn_res_fused", 4, []),
@@ -850,7 +851,7 @@ def test_cli_info(tiny, capsys):
 @pytest.mark.parametrize("options,flag", [
     ({"device": "cpu"}, "CUDA"), ({"engine": "native"}, "--engine"),
     ({"adapter": "weights"}, "--adapter"), ({"codec": "latin"}, "--codec"),
-    ({"drafter": "draft"}, "--drafter"), ({"global_kv": "k2v1"}, "--global-kv"),
+    ({"drafter": "draft"}, "--drafter"), ({"global_kv": "k2v1_disk"}, "--global-kv"),
     ({"memory_preset": "missing"}, "Available presets"), ({"head_topk": -1}, "--head-topk"),
     ({"hot_fraction": -1}, "--hot-fraction"), ({"cpu_cache_mb": -1}, "--cpu-cache-mb"),
 ])
@@ -897,7 +898,7 @@ def test_open_and_stream(tiny, reference_backend):
 
     with open_model(tiny, device="cuda:2", memory_preset="D24", cache_mb=0, cpu_cache_mb=0,
                     head_topk=16, cpu_cold_compute=True, hot_fraction=0, prefetch=False) as (loaded, tok):
-        assert reference_backend == [dict(device="cuda:2", vram_cache_bytes=0, cpu_cache_bytes=0,
+        assert reference_backend == [dict(device="cuda:2", global_kv_mode=None, vram_cache_bytes=0, cpu_cache_bytes=0,
                                           hot_fraction=0, cpu_cold_compute=True, head_topk=16,
                                           gate_kind="energy", gate_value=0.9, prefetch=False)]
         assert loaded.engine == "inkling_stacked" and loaded.target.active_memory_preset == "d24"
@@ -932,7 +933,7 @@ def test_static_buffer_and_cancellation(tiny, monkeypatch):
 
     with Inkling2StackedCUDA(tiny, device="cpu", hot_fraction=1) as model:
         logits = torch.tensor([0.0, 10.0, 3.0])
-        monkeypatch.setattr(model, "prefill", lambda *args: logits)
+        monkeypatch.setattr(model, "prefill", lambda *args, **kwargs: logits)
         monkeypatch.setattr(model, "decode_step", lambda *args: logits)
         with pytest.raises(ValueError, match="prompt"):
             list(stream_stacked_cuda(model, [], max_tokens=1))
@@ -949,7 +950,8 @@ def test_cuda_commands(tiny, reference_backend, capsys, monkeypatch):
     from runtime_cuda import cli
 
     options = [str(tiny), "--memory-preset", "0.6gb", "--cache-mb", "0", "--cpu-cache-mb", "0",
-               "--no-prefetch", "--head-topk", "12", "--max-tokens", "2", "--top-k", "5", "--seed", "1"]
+               "--no-prefetch", "--head-topk", "12", "--max-tokens", "2", "--top-k", "5", "--seed", "1",
+               "--global-kv", "q8_0", "--prefill-chunk", "1"]
     assert cli.main(["generate", *options, "--prompt", "42", "--stats"]) == 0
     err = capsys.readouterr().err
     assert all(key in err for key in ("preset=0.6gb", "ssd=", "pcie=", "hit="))
@@ -962,7 +964,8 @@ def test_cuda_commands(tiny, reference_backend, capsys, monkeypatch):
     assert result["engine"] == "inkling_stacked" and result["memory_preset"] == "0.6gb"
     assert result["prompt_tokens"] == [1, 2] and len(result["generated_tokens"]) == 2
     assert all(opt["vram_cache_bytes"] == opt["cpu_cache_bytes"] == 0 and
-               opt["head_topk"] == 12 and not opt["prefetch"] for opt in reference_backend)
+               opt["head_topk"] == 12 and opt["global_kv_mode"] == "q8_0" and not opt["prefetch"]
+               for opt in reference_backend)
 
 
 def test_cuda_server(tiny, reference_backend):
@@ -972,9 +975,11 @@ def test_cuda_server(tiny, reference_backend):
 
     args = build_parser().parse_args(["serve", str(tiny), "--device", "cuda", "--no-thinking",
                                       "--cpu-cache-mb", "0", "--prompt-cache", "1", "--top-k", "12",
+                                      "--global-kv", "k2v1", "--prefill-chunk", "16",
                                       "--top-p", "0.95", "--seed", "42", "--max-tokens", "3"])
     with closing(Engine(args)) as engine:
         assert engine.is_inkling and engine.supports_sampling_filters and engine.prompt_cache is None
+        assert reference_backend[0]["global_kv_mode"] == "k2v1"
         assert engine.model.target.active_memory_preset == "1.6gb"
         request = {"messages": [{"role": "user", "content": "42"}], "temperature": 0.8}
         assert "Thinking effort level: 0" in engine.render(request)
@@ -1016,6 +1021,353 @@ def test_prefill_positions_across_chunks(tiny, monkeypatch):
         monkeypatch.setattr(engine, "cuda", True)
         monkeypatch.setattr(engine, "_body", body)
         engine.prefill([1, 2], cache)
-        engine.prefill([3] * 17, cache)
+        engine.prefill([3] * 17, cache, prefill_chunk=16)
         assert positions == [[0, 1], list(range(2, 18)), [18]]
         assert cache.seq_len == cache.pos.item() == 19
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+@pytest.mark.parametrize("hot,budget", [(0, 0), (0.25, 16_000_000), (1, 16_000_000)])
+def test_grouped_prefill(tiny, device, hot, budget, monkeypatch):
+    """One read/copy per distinct record per visit, even with no expert cache."""
+    with Inkling2StackedCUDA(
+        tiny, device=device, hot_fraction=hot, vram_cache_bytes=budget, cpu_cache_bytes=0,
+        prefetch=False, global_kv_mode="fp16",
+    ) as model:
+        prompt = [i % 120 for i in range(128)]
+        cache = model.make_cache(len(prompt))
+        reference = {}
+        for n, token in enumerate(prompt, 1):
+            logits = model.decode_step(token, cache)
+            if n in (1, 7, 32, 128):
+                reference[n] = logits.clone()
+        store = model.store
+        assert store.resident == (hot == 1)
+        copies, reads = [], []
+        original = store._copies
+        read = store._read
+
+        def read_records(keys):
+            reads.extend(keys)
+            return read(keys)
+
+        def copy_records(keys):
+            copies.extend(keys)
+            return original(keys)
+
+        monkeypatch.setattr(store, "_copies", copy_records)
+        monkeypatch.setattr(store, "_read", read_records)
+        for n, expected in reference.items():
+            copies.clear()
+            reads.clear()
+            actual = model.prefill(prompt[:n], model.make_cache(n))
+            assert (actual - expected).abs().max().item() < 1e-3
+            assert actual.argmax() == expected.argmax()
+            assert len(reads) <= len(copies) <= 2 * model.cfg.n_routed_experts * model.cfg.total_visits
+            visits = [i for i, _, _ in model.schedule]
+            for records in (reads, copies):
+                assert all(records.count(key) <= visits.count(key[1]) for key in set(records))
+            if hot == 0:
+                assert copies
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("length,offload,slots", [(64, False, 128), (512, True, 4096), (512, True, 128)])
+def test_cuda_two_tier_prefill(tiny, length, offload, slots, monkeypatch):
+    from .inkling.k2v1_cache import CudaK2V1Slot
+
+    monkeypatch.setenv("LAMQ_CUDA_KV_OFFLOAD_K2V1_PREFILL", "1" if offload else "0")
+    monkeypatch.setenv("LAMQ_CUDA_KV_LRU_SLOTS", str(slots))
+    monkeypatch.setenv("LAMQ_CUDA_KV_PREFETCH_TOPK", "64")
+    monkeypatch.setenv("LAMQ_CUDA_KV_RECENT_EXACT", "16")
+    calls = []
+    for name in ("offload_k2v1_for_prefill", "restore_k2v1_after_prefill", "start_prefetch"):
+        original = getattr(CudaK2V1Slot, name)
+
+        def track(self, *args, _fn=original, **kwargs):
+            calls.append(_fn.__name__)
+            return _fn(self, *args, **kwargs)
+
+        monkeypatch.setattr(CudaK2V1Slot, name, track)
+
+    def run(mode):
+        with Inkling2StackedCUDA(tiny, global_kv_mode=mode, hot_fraction=0, vram_cache_bytes=0) as m:
+            # Leave a singleton after a full chunk during forced offload.
+            cache = m.make_cache(length + 3, prefill_chunk=73 if offload else 32)
+            assert cache.global_kv_mode == mode
+            prompt = [i % 120 for i in range(length)]
+            logits = [m.prefill(prompt, cache).clone()]
+            if mode == "k2v1":
+                assert cache.prefill_slabs._kv is None
+                for slot in cache.k2v1_slots:
+                    if slot is not None:
+                        assert slot.host_q8_kv.is_pinned() and slot.k2_buf.is_cuda
+                        assert slot.kv_len == length and not slot.offloaded_prefill
+            for token in (3, 6, 9):
+                logits.append(m.decode_step(token, cache).clone())
+            assert cache.seq_len == cache.pos.item() == length + 3
+            assert hasattr(cache, "_stacked_graph")
+            return torch.stack(logits)
+
+    expected = run("fp16")
+    actual = run("k2v1")
+    assert calls.count("offload_k2v1_for_prefill") == calls.count("restore_k2v1_after_prefill") == (2 if offload else 0)
+    assert ("start_prefetch" in calls) == (length > slots)
+    # Prefill always uses Q8. Once evicted, older tokens use approximate
+    # two-bit keys and one-bit values during decode.
+    torch.testing.assert_close(actual[0], expected[0], atol=1e-2, rtol=0)
+    if length <= slots:
+        torch.testing.assert_close(actual[1:], expected[1:], atol=1e-2, rtol=0)
+    else:
+        assert torch.all(torch.nn.functional.cosine_similarity(actual[1:], expected[1:]) > 0.95)
+    assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", ["auto", "q8_0", "q4_0", "lm4", "lm4_3", "lm3_2", "lm2", "lm2_1"])
+def test_cuda_stacked_graph_modes(tiny, mode):
+    from .inkling.stacked import stream_stacked_cuda
+
+    hot = 0 if mode in ("q8_0", "lm4_3") else 1
+    with Inkling2StackedCUDA(tiny, global_kv_mode=mode, hot_fraction=hot, vram_cache_bytes=0 if not hot else 16_000_000) as m:
+        stats = {}
+        prompt = [i % 120 for i in range(72)]
+        tokens = list(stream_stacked_cuda(m, prompt, max_tokens=3, prefill_chunk=32, stats_out=stats))
+        assert stats["graph_setup_seconds"] > 0
+        assert stats["global_kv_mode"] == ("fp16" if mode == "auto" else mode)
+        cache = m.make_cache(75, prefill_chunk=32)
+        logits = m.prefill(prompt, cache)
+        for i, token in enumerate(tokens):
+            assert int(logits.argmax()) == token
+            if i < 2:
+                logits = m.prefill([token], cache)
+
+
+@pytest.mark.parametrize("mode", ["auto", "fp16", "k2v1", "q8_0", "q4_0", "lm4_3"])
+def test_stacked_kv_forwarding(tiny, reference_backend, mode, monkeypatch):
+    from runtime_cuda import open_model, stream_tokens
+
+    with open_model(tiny, device="cuda", global_kv=mode) as (loaded, _):
+        assert reference_backend[0]["global_kv_mode"] == mode
+        model = loaded.target
+        calls = []
+        original = model._hidden
+
+        def trace(ids, cache):
+            calls.append(len(ids))
+            return original(ids, cache)
+
+        monkeypatch.setattr(model, "_hidden", trace)
+        for chunk in (None, -1, 0, 16, 64, 512):
+            calls.clear()
+            list(stream_tokens(loaded, list(range(17)), max_tokens=1, prefill_chunk=chunk))
+            assert calls == ([16, 1] if chunk == 16 else [17])
+        with pytest.raises(ValueError, match="prefill-chunk"):
+            list(stream_tokens(loaded, [1], max_tokens=1, prefill_chunk=-2))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_auto_kv_budget(tiny, monkeypatch):
+    from .inkling.kv_policy import GIB, estimate_kv_bytes
+
+    with Inkling2StackedCUDA(tiny, global_kv_mode="auto") as m:
+        limit = estimate_kv_bytes(m.cfg, 8192, 512, element_bytes=2) + int(1.5 * GIB)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (limit, limit))
+        cache = m.make_cache(8192)
+        assert cache.global_kv_mode == "fp16" and cache.prefill_chunk == 512
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (limit - 1, limit))
+        cache = m.make_cache(8192)
+        assert cache.global_kv_mode == "k2v1" and cache.prefill_chunk == 2048
+        assert cache.kv[0].size(2) == m.cfg.sliding_window_size + cache.prefill_chunk
+
+
+def test_grouped_prefill_small_host_cache(tmp_path):
+    """Spilled GPU records must yield to demand when host staging is smaller."""
+    from .inkling.stacked.prefill import expert_batches
+
+    cfg = _cfg(layers=2, experts=64, k=8)
+    info = _expert_files(tmp_path, cfg)
+    base, _ = _bytes(info)
+    rng = np.random.default_rng(201)
+    with TieredExpertStore(tmp_path, info, cfg, 0.25, 29 * base, 5 * base, prefetch=False, device="cpu") as s:
+        for layer in (0, 1, 0, 1):
+            ids = rng.integers(0, 64, (512, 8))
+            mask = rng.random(ids.shape) < 0.04
+            seen = set()
+            for experts, needs, pairs, rows in expert_batches(ids, mask, s.hot[layer], s.batch_units):
+                assert not seen.intersection(experts)
+                seen.update(experts)
+                np.testing.assert_array_equal(np.asarray(experts)[rows], ids.flatten()[pairs])
+                visit = s.prepare(layer, experts, needs, batch=True)
+                _verify(visit, experts, needs, tmp_path, layer, info)
+            assert seen == set(ids.flatten())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", ["fp16", "k2v1"])
+def test_cuda_graph_setup_timing(tiny, monkeypatch, mode):
+    from runtime_cuda import open_model, stream_tokens
+
+    with open_model(tiny, device="cuda", global_kv=mode, memory_preset="0.6gb") as (loaded, _):
+        steps = []
+        original = loaded.target.prepare_decode
+
+        def capture(cache):
+            if not hasattr(cache, "_stacked_graph"):
+                steps.append("capture")
+            original(cache)
+
+        monkeypatch.setattr(loaded.target, "prepare_decode", capture)
+        stats = {}
+        tokens = stream_tokens(loaded, [1, 2, 3], max_tokens=3, prefill_chunk=2, stats_out=stats)
+        next(tokens)
+        assert steps == ["capture"]
+        assert len(list(tokens)) == 2 and steps == ["capture"]
+        assert 0 < stats["graph_setup_seconds"] < stats["time_to_first_token_seconds"]
+        assert stats["prefill_seconds"] + stats["graph_setup_seconds"] <= stats["time_to_first_token_seconds"]
+        assert stats["decode_tokens_per_second"] > 0
+
+
+@pytest.mark.parametrize("override", [None, 0])
+def test_all_residency(tiny, reference_backend, override):
+    from runtime_cuda import open_model
+    from .inkling.stacked.presets import resolve_stacked_preset
+
+    manifest = json.loads((tiny / "manifest.json").read_text())
+    opts = resolve_stacked_preset(manifest, memory_preset="all", cache_mb=override)
+    with open_model(tiny, memory_preset="all", cache_mb=override) as (loaded, _):
+        store = loaded.target.store
+        assert store.resident == (override is None)
+        needed = store.hot.size * store.sizes[1]
+        assert opts["cache_bytes"] == (needed if override is None else 0)
+        assert opts["cpu_cache_bytes"] == (0 if override is None else 9_200_000_000)
+    del manifest["experts"]["expert_energy"]
+    assert resolve_stacked_preset(manifest, memory_preset="all")["cache_bytes"] == needed
+    assert resolve_stacked_preset(manifest, hot_fraction=1, cache_mb=0)["cpu_cache_bytes"] == 9_200_000_000
+    assert resolve_stacked_preset(manifest, hot_fraction=1, cache_mb=0, cpu_cache_mb=0)["cpu_cache_bytes"] == 0
+    manifest["presets"] = {"all": {"cache_bytes": 0}}
+    assert resolve_stacked_preset(manifest, memory_preset="all")["cache_bytes"] == 0
+    manifest["presets"]["all"].update(hot_fraction=1.0, cpu_cache_bytes=0)
+    legacy = resolve_stacked_preset(manifest, memory_preset="all", cache_mb=override)
+    assert legacy["cache_bytes"] == opts["cache_bytes"]
+    assert legacy["cpu_cache_bytes"] == opts["cpu_cache_bytes"]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_decode_expert_fp16(device):
+    from .inkling.formats import trellis_states
+    from .inkling.stacked.rtr0p5_cuda import decode_rtr0p5_f16, decode_rtr2_f16
+
+    rng = np.random.default_rng(813)
+    h, d = 2304, 1152
+    scratch = torch.empty(2 * d, h, device=device, dtype=torch.float16)
+    for residual, unpack in enumerate((decode_rtr0p5_f16, decode_rtr2_f16)):
+        layout = _layout(h, d, residual)
+        records = _records(rng, layout, 2)
+        table = torch.from_numpy(rng.standard_normal(4096 if residual else (1024, 2)).astype("e"))
+        buf = records.flatten().to(device)
+        for side, m, n in (("gu", 2 * d, h), ("dn", h, d)):
+            co, size = layout[side + "_codes"].values()
+            so = layout[side + "_scales"]["offset"]
+            codes = records[1, co // 4:][:size // 4].view(m, -1)
+            scales = records[1].view(torch.float16)[so // 2:][:m]
+            if residual:
+                w = table[trellis_states(codes, n, 2, 1)]
+            else:
+                w = table[rtr0p5_unpack(codes, n)].flatten(1)
+            y = unpack(buf, records.size(1), co, so, table.to(device), m, n, out=scratch[:m, :n])
+            assert y.data_ptr() == scratch.data_ptr()
+            torch.testing.assert_close(y.cpu(), w * scales[:, None], atol=1e-5, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fmt", ["lm4", "lm8", "rtr2", "rtr4"])
+def test_cuda_projection_matmul(fmt):
+    rng = torch.Generator().manual_seed(523)
+    m, n, t = 128, 256, 35
+    raw = torch.randint(256, (m, n * int(fmt[-1]) // 8), dtype=torch.uint8, generator=rng)
+    codes = raw if fmt.startswith("lm") else raw.view(torch.int32)
+    lut = torch.randn(2 ** int(fmt[-1]) if fmt.startswith("lm") else 4096, generator=rng).half()
+    scales = (torch.rand(m, generator=rng) / 32).half()
+    spec = (fmt, m, codes, scales, lut)
+    gpu = (fmt, m, codes.cuda(), scales.cuda(), lut.cuda())
+    signs = torch.randn(n, generator=rng).sign()
+    x = torch.randn(t, n, generator=rng)
+    expected, = model._Projection([(spec, signs, None)])(x)
+    actual, = model._Projection([(gpu, signs.cuda(), None)])(x.cuda())
+    rot = rht_in_stack(x.cuda()[None], signs.cuda()[None])[0]
+    reference = model.packed_gemv(rot, gpu[2], gpu[3], fmt, m, n, gpu[4],
+                                  expert_ids=torch.zeros(t, device="cuda", dtype=torch.int32), x_div=1)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=1e-4)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("preset", ["1.6gb", "all"])
+@pytest.mark.parametrize("length", [65, 193])
+def test_hybrid_decode(tiny, preset, length, monkeypatch):
+    from runtime_cuda import open_model
+
+    monkeypatch.setenv("LAMQ_CUDA_KV_LRU_SLOTS", "128")
+    monkeypatch.setenv("LAMQ_CUDA_KV_PREFETCH_TOPK", "64")
+    monkeypatch.setenv("LAMQ_CUDA_KV_RECENT_EXACT", "16")
+    with open_model(tiny, device="cuda", global_kv="k2v1", memory_preset=preset) as (loaded, _):
+        m = loaded.target
+        assert m.store.resident == (preset == "all")
+        eager, live = (m.make_cache(length + 5) for _ in range(2))
+        prompt = [i % 120 for i in range(length)]
+        m.prefill(prompt, eager)
+        m.prefill(prompt, live)
+        slots = [s for s in live.k2v1_slots if s is not None]
+        assert slots
+        state = [x for row in live.conv_state for x in row]
+        state.extend(x for x in live.kv if x is not None)
+        state.extend(x for ks in slots for x in (ks.k2_buf, ks.v1_buf, ks.lru_pos_gpu))
+        before = [x.clone() for x in state]
+        m.prepare_decode(live)
+        assert live.seq_len == live.pos.item() == length
+        assert all(ks.kv_len == length and ks.prefetch_misses == 0 for ks in slots)
+        for x, y in zip(state, before, strict=True):
+            torch.testing.assert_close(x, y, rtol=0, atol=0, equal_nan=True)
+        for n, token in enumerate((9, 7, 11, 8, 14), 1):
+            expected = m.prefill([token], eager)
+            actual = m.decode_step(token, live)
+            assert (actual - expected).abs().max().item() < 1e-4
+            assert actual.argmax() == expected.argmax()
+            assert live.seq_len == live.pos.item() == length + n
+            assert all(ks.kv_len == live.seq_len for ks in slots)
+        assert any(ks.prefetch_misses for ks in slots) == (length > 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_mixed_expert_prefill(tiny, monkeypatch):
+    """One hot path, one partial expansion and a vector tail sharing two tokens."""
+    with Inkling2StackedCUDA(tiny, hot_fraction=0, vram_cache_bytes=0) as m:
+        moe = m.layers[0].moe
+        scratch = torch.empty((128, 128), device="cuda", dtype=torch.float16)
+        ids = torch.tensor([[0, 1, 2]] * 30 + [[3, 4, 5], [6, 4, 7]], dtype=torch.int32, device="cuda")
+        weights = torch.full((32, 3), 1.0 / 3, device="cuda")
+        expand = torch.zeros_like(ids, dtype=torch.bool)
+        expand[:7, 0] = True
+        expand[:, 1] = True
+        x = torch.randn(32, 128, device="cuda", generator=torch.Generator(device="cuda").manual_seed(17))
+        rot = model._rotate(x, moe.gu)
+        expected = moe._prefill(ids, weights, expand, rot, None)
+        records = []
+        for name in ("decode_rtr0p5_f16", "decode_rtr2_f16"):
+            decode = getattr(model, name)
+
+            def track(*args, _decode=decode, **kwargs):
+                records.append((_decode.__name__, kwargs["out"].data_ptr()))
+                return _decode(*args, **kwargs)
+
+            monkeypatch.setattr(model, name, track)
+        actual = moe._prefill(ids, weights, expand, rot, scratch)
+        assert {ptr for _, ptr in records} == {scratch.data_ptr()}
+        assert [name for name, _ in records].count("decode_rtr0p5_f16") == 6
+        assert [name for name, _ in records].count("decode_rtr2_f16") == 4
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-3)
+        torch.testing.assert_close(moe._prefill(ids, weights, expand, rot, scratch), actual, rtol=0, atol=0)

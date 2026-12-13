@@ -684,6 +684,33 @@ class Inkling2Cache:
                 total += d.ram_bytes()
         return total
 
+    def k2v1_attention(self, slot, q, rel, proj_t, q_in, sink_w, length, q_pos0, tree_depth=None, tree_mask=None):
+        return gqa_k2v1_twotier_sdpa_fast(
+            q, self.kv_k_u8[slot], self.kv_k_sc[slot], self.kv_v_u8[slot], self.kv_v_sc[slot],
+            self.kv_q8_i8[slot], self.kv_q8_sc[slot], rel, proj_t, q_in, sink_w,
+            len(q), length, self.kv_start[slot], q_pos0, self.kv_cap[slot],
+            tree_depth=tree_depth, tree_mask=tree_mask, recent_exact=self.recent_exact,
+        )
+
+    def disk_prefill(self, dslot, q, rel, proj_t, q_in, sink_w, length, q_pos0):
+        def read(start, n):
+            return *dslot.read_slab_mx(start, n), n, 0
+
+        return self._q8_prefill(read, q, rel, proj_t, q_in, sink_w, length, q_pos0)
+
+    def _q8_prefill(self, read, q, rel, proj_t, q_in, sink_w, length, q_pos0):
+        t = q.shape[0]
+
+        def slabs():
+            for start in range(0, length, self.prefill_slab):
+                n = min(length - start, self.prefill_slab)
+                data, scales, capacity, offset = read(start, n)
+                yield gqa_flash_sdpa_q8_slab(
+                    q, data, scales, rel, proj_t, t, n, start, q_pos0, capacity, row_offset=offset,
+                )
+
+        return merge_q8_prefill_slabs(slabs(), q_in, sink_w, t)
+
     def kv_disk_bytes(self) -> int:
         """Total bytes stored in NVMe-backed Q8 temp files (`k2v1_disk` mode)."""
         seen: set[int] = set()
@@ -1798,12 +1825,17 @@ class PackedLMHead:
 
 # ----------------------------------------------------------------------------- Decoder Layer & Full Looped Model
 
+def batched_matvec(x: mx.array, weight: mx.array) -> mx.array:
+    """Apply each matrix to a vector, retaining decode precision on TF32-capable GPUs."""
+    return (weight @ x[..., None])[..., 0]
+
+
 @mx.compile
 def _block_attn_res_compiled(q: mx.array, stacked: mx.array, inv_sqrt_h: mx.array) -> mx.array:
     st_n = mx.fast.rms_norm(stacked, None, 1e-6)
-    scores = mx.einsum("qh,btsh->btqs", q, st_n) * inv_sqrt_h
+    scores = batched_matvec(st_n, q).swapaxes(-1, -2) * inv_sqrt_h
     w = mx.softmax(scores, axis=-1)
-    return mx.einsum("btqs,btsh->btqh", w, st_n)
+    return batched_matvec(w, st_n.swapaxes(-1, -2)[..., None, :, :])
 
 
 def block_attn_res(query: mx.array, block_states: list[mx.array], partial: mx.array) -> tuple[mx.array, ...]:
@@ -1911,11 +1943,11 @@ def _gqa_sdpa_sinks_compiled(
     sinks: mx.array,
     inv_sqrt_d: mx.array,
 ) -> mx.array:
-    scores = mx.matmul(q, k.transpose(0, 1, 2, 4, 3)) * inv_sqrt_d + pos_bias
+    scores = batched_matvec(q, k[..., None, :, :]) * inv_sqrt_d + pos_bias
     scores = mx.where(allowed, scores, -1e9)
     combined = mx.concatenate([scores, sinks], axis=-1)
     probs = mx.softmax(combined, axis=-1)[..., :-1]
-    return mx.matmul(probs, v)
+    return batched_matvec(probs, v.swapaxes(-1, -2)[..., None, :, :])
 
 
 def _gqa_sdpa_sinks(
@@ -2291,30 +2323,16 @@ class PackedDecoderLayer:
         )
         eff_mode = "fp16" if self.is_sliding else cfg.global_kv_mode
         if KV_buf is None and eff_mode == "k2v1" and cache.kv_q8_i8[use_kv_slot] is not None:
-            attn_out = gqa_k2v1_twotier_sdpa_fast(
-                q,
-                cache.kv_k_u8[use_kv_slot], cache.kv_k_sc[use_kv_slot],
-                cache.kv_v_u8[use_kv_slot], cache.kv_v_sc[use_kv_slot],
-                cache.kv_q8_i8[use_kv_slot], cache.kv_q8_sc[use_kv_slot],
-                rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
-                T, kv_len, kv_start, q_pos0, kv_cap,
-                tree_depth=tree_depth, tree_mask=tree_mask,
-                recent_exact=cache.recent_exact,
+            attn_out = cache.k2v1_attention(
+                use_kv_slot, q, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16,
+                kv_len, q_pos0, tree_depth, tree_mask,
             )
         elif KV_buf is None and eff_mode == "k2v1_disk" and cache.kv_disk_lru[use_kv_slot] is not None:
             dslot = cache.kv_disk_lru[use_kv_slot]
             if T > 8 and tree_depth is None:
-                slab_sz = cache.prefill_slab
-                slab_outs = []
-                for s0 in range(0, kv_len, slab_sz):
-                    slen = min(slab_sz, kv_len - s0)
-                    si8, ssc = dslot.read_slab_mx(s0, slen)
-                    slab_outs.append(
-                        gqa_flash_sdpa_q8_slab(
-                            q, si8, ssc, rel_st, self.rel_proj_t_f16, T, slen, s0, q_pos0, slen,
-                        )
-                    )
-                attn_out = merge_q8_prefill_slabs(slab_outs, q_in, self.sink_w_f16, T)
+                attn_out = cache.disk_prefill(
+                    dslot, q, rel_st, self.rel_proj_t_f16, q_in, self.sink_w_f16, kv_len, q_pos0,
+                )
             else:
                 lru_kv, lru_sc, lru_pos, pos_to_lru, n_lru = dslot.get_mlx_lru()
                 attn_out = gqa_k2v1_lru_sdpa_fast(
@@ -2487,6 +2505,8 @@ class PackedDecoderLayer:
 
 class Inkling2LoopPackedMLX:
     """Complete standalone Inkling-2-Mini text model running directly from packed artifacts on Apple Silicon."""
+
+    _cache_loop_weights = True
 
     def __init__(
         self,
@@ -2672,7 +2692,7 @@ class Inkling2LoopPackedMLX:
         num_pre = n_blocks
 
         # On Metal 4 (M5 MPP), keep fused dense_stage_matmul_evolved active through T <= 32 instead of dequantizing FP16 weights
-        cache_loop_w = (T >= (64 if _has_mpp() else 16)) and (cfg.loop_passes > 1)
+        cache_loop_w = self._cache_loop_weights and T >= (64 if _has_mpp() else 16) and cfg.loop_passes > 1
         loop_w_cache: dict[int, tuple[mx.array, mx.array]] = {}
         num_loop = cfg.loop_end - cfg.loop_start
         share_loop_kv = cfg.shared_loop_kv and (cfg.loop_passes > 1)

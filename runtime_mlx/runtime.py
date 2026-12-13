@@ -864,7 +864,7 @@ class Runtime:
         if self.format == "inkling-stacked-mac-v1":
             from .inkling.stacked import stream_stacked
 
-            return stream_stacked(self.model, ids, top_k=top_k, seed=seed,
+            return stream_stacked(self.model, ids, top_k=top_k, seed=seed, prefill_chunk=prefill_chunk,
                                   max_thinking_tokens=max_thinking_tokens, **common)
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial

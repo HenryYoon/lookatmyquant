@@ -7,8 +7,9 @@ import math
 import os
 import subprocess
 import time
+import weakref
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import fields
 from pathlib import Path
@@ -22,6 +23,7 @@ from runtime_cuda.inkling.formats import (
     rht_in_stack,
     rht_out,
 )
+from runtime_cuda.inkling.kv_policy import _default_global_kv_mode, resolve_inkling_cuda_kv_mode
 from runtime_cuda.inkling.model import (
     Inkling2Cache,
     Inkling2Config,
@@ -41,7 +43,8 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 from .cpu_experts import ColdJob, CPUExperts
-from .rtr0p5_cuda import route_top8_cuda, stacked_moe_gemv
+from .prefill import GEMM_MIN_PAIRS, GEMM_MIN_TOKENS, PAIR_CHUNK, RESIDENT_CHUNK, expert_batches, prefill_size
+from .rtr0p5_cuda import decode_rtr0p5_f16, decode_rtr2_f16, route_top8_cuda, stacked_moe_gemv
 from .tiered_store import TieredExpertStore, Visit
 
 if torch.cuda.is_available():
@@ -50,10 +53,9 @@ if torch.cuda.is_available():
     from runtime_cuda.inkling.fused import block_attn_res_fused, message_gates_fused
     from runtime_cuda.inkling.gemv import DenseStageGEMV, packed_gemv, rtr_multitable
     from runtime_cuda.inkling.rht import rht
+    from runtime_cuda.inkling.triton_kernels import packed_matmul
     from runtime_cuda.inkling.tuning import tuning_for
 
-
-_PREFILL_CHUNK = 16
 
 
 def _config(raw):
@@ -199,7 +201,14 @@ class _Projection:
         rot = rht_in_stack(x, self.signs)
         t, n = xs[0].shape
         parts = [None] * len(xs)
-        if rot.is_cuda and t > 1:
+        if rot.is_cuda and t > 2:
+            for j, (fmt, m, codes, scales, table) in enumerate(self.specs):
+                lm = fmt.startswith("lm")
+                parts[self.order[j]] = packed_matmul(
+                    rot[j], codes[None], scales[None], fmt, m, n,
+                    levels=table if lm else None, lut=None if lm else table,
+                )
+        elif rot.is_cuda and t == 2:
             # T is a grid dimension here. packed_gemv expands the raw LUT itself.
             ids = torch.zeros(t, dtype=torch.int32, device=x.device)
             for j, (fmt, m, codes, scales, table) in enumerate(self.specs):
@@ -261,9 +270,8 @@ class _Embedding:
             root / info["file"], 1, size, store, stack, store.full_ram or store.resident
         )
         self._batch = torch.empty(
-            (_PREFILL_CHUNK, self.dim), pin_memory=store.cuda, dtype=torch.float32
+            (1, self.dim), pin_memory=store.cuda, dtype=torch.float32
         )
-        self._embed_host = self._batch[:1]
         self._copied = torch.cuda.Event() if store.cuda else None
         self.host_bytes = (size if self.data is not None else 0) + self._batch.nbytes
 
@@ -293,7 +301,11 @@ class _Embedding:
         if self._copied is not None and not self._copied.query():
             # A caller can enqueue two steps without reading the first logits.
             self._copied.synchronize()
-        x = self._embed_host if len(ids) == 1 else self._batch[: len(ids)]
+        if len(ids) > len(self._batch):
+            self.host_bytes -= self._batch.nbytes
+            self._batch = torch.empty((len(ids), self.dim), pin_memory=self.store.cuda, dtype=torch.float32)
+            self.host_bytes += self._batch.nbytes
+        x = self._batch[: len(ids)]
         a = x.numpy()
         a[:, ::2], a[:, 1::2] = packed & 15, packed >> 4
         a -= 8
@@ -508,15 +520,17 @@ class _MoE:
             *args,
             2 * self.cfg.intermediate_size,
             s.offsets["gu"],
-            x_div=self.k,
+            x_div=self.k if weights is not None else 1,
         )
         rot = _rotate(_activation(gu, *self.caps), self.dn)
         dn = stacked_moe_gemv(*rot, *args, self.cfg.hidden_size, s.offsets["dn"])
+        if weights is None:
+            return dn
         if dn.is_cuda:
             return moe_combine(dn, weights)
         return (dn.reshape(len(weights), self.k, -1) * weights[..., None]).sum(1)
 
-    def route(self, h, slot):
+    def route(self, h, slot, *, grouped=False):
         s = self.store
         target = self.lookahead.get(slot) if len(h) == 1 else None
         ahead = (h @ target[1].T, target[2]) if target else None
@@ -524,7 +538,7 @@ class _MoE:
             h @ self.router.T,
             self.bias,
             self.params,
-            s.resident,
+            s.resident and not grouped,
             lookahead=ahead,
             k=self.k,
         )
@@ -561,9 +575,98 @@ class _MoE:
         else:
             gpu.add_(result)
 
-    def __call__(self, h, slot, masks=None):
+    def _matmul(self, rot, visit, record, expanded, scratch):
+        """Each multiply consumes the previous decode before scratch is reused."""
+        src, base, _, res = record
+        buf = visit.arena if src else visit.pinned
+
+        def project(side, x, m):
+            n = x.size(-1)
+            weights = scratch.view(-1)[:m * n].view(m, n)
+            bc, bs, rc, rs = self.store.offsets[side]
+            decode_rtr0p5_f16(buf, base, bc, bs, self.luts[0], m, n, out=weights)
+            y = torch.mm(x[0].half(), weights.T, out_dtype=torch.float32)
+            if expanded:
+                decode_rtr2_f16(visit.arena, res, rc, rs, self.luts[1], m, n, out=weights)
+                y[:expanded].add_(torch.mm(x[1, :expanded].half(), weights.T, out_dtype=torch.float32))
+            return y
+
+        gu = project("gu", rot, 2 * self.cfg.intermediate_size)
+        mid = _rotate(_activation(gu, *self.caps), self.dn)
+        return project("dn", mid, self.cfg.hidden_size)
+
+    def _prefill(self, ids, weights, expand, rot, scratch):
         s = self.store
-        ids, w, ex, rot = self.route(h, slot)
+        # One blocking route copy retires the previous visit's readers.
+        routes, masks = torch.stack((ids, expand.int())).cpu().numpy()
+        out = rot.new_zeros((len(weights), self.cfg.hidden_size))
+        s.token_visits += len(weights)
+        units = 5 * self.cfg.n_routed_experts if s.resident else s.batch_units
+        for batch, (eids, needs, pairs, rows) in enumerate(
+            expert_batches(routes, masks, s.hot[self.layer], units)
+        ):
+            if batch and s.cuda:
+                # CPU staging may be overwritten or compacted. With the entire
+                # bank in RAM only the device arena needs an ordering fence.
+                current = torch.cuda.current_stream(s.device)
+                if s.full_ram:
+                    s.copy_stream.wait_stream(current)
+                else:
+                    current.synchronize()
+            visit = s.prepare(self.layer, eids, needs, batch=True)
+            expanded = masks.ravel()[pairs].astype(bool)
+            extra = int(expanded.sum()) - sum(needs)
+            s.expanded += extra
+            s.l1_hits += len(pairs) - len(eids) + (0 if s.resident else extra)
+            if scratch is not None:
+                counts = np.bincount(rows)
+                starts = counts.cumsum() - counts
+                n_exp = np.bincount(rows[expanded], minlength=len(eids))
+                large = counts >= GEMM_MIN_PAIRS
+                if large.any():
+                    ix = torch.from_numpy(pairs).to(s.device, non_blocking=True)
+                    tokens = ix // self.k
+                    w = weights.flatten().index_select(0, ix)
+                    for j in np.flatnonzero(large):
+                        sl = slice(starts[j], starts[j] + counts[j])
+                        tok = tokens[sl]
+                        dn = self._matmul(rot.index_select(1, tok), visit, visit.records[j], n_exp[j], scratch)
+                        out.index_add_(0, tok, dn * w[sl, None])
+                tail = ~large[rows]
+                if not tail.any():
+                    continue
+                pairs, rows = pairs[tail], rows[tail]
+            # Group the vector tail by router rank. Within a rank every
+            # destination is unique, so additions never race on the same row.
+            order = np.argsort(pairs % self.k, kind="stable")
+            pairs, rows = pairs[order], rows[order]
+            # Rarely selected experts share a single vector launch per slice.
+            ix, row = torch.from_numpy(np.stack((pairs, rows))).to(s.device, non_blocking=True)
+            desc = visit.desc.index_select(0, row)
+            desc[:, 2] = expand.flatten().index_select(0, ix)
+            tokens = ix // self.k
+            w = weights.flatten().index_select(0, ix)
+            for start in range(0, len(pairs), PAIR_CHUNK):
+                sl = slice(start, start + PAIR_CHUNK)
+                tok = tokens[sl]
+                sub = Visit(visit.pinned, visit.arena, desc[sl], [])
+                dn = self._project(rot.index_select(1, tok), sub, None) * w[sl, None]
+                if s.cuda:
+                    offset = 0
+                    for count in np.bincount(pairs[sl] % self.k):
+                        if count:
+                            rank = slice(offset, offset + count)
+                            out.index_add_(0, tok[rank], dn[rank])
+                            offset += count
+                else:
+                    out.index_add_(0, tok, dn)
+        return out
+
+    def __call__(self, h, slot, masks=None, scratch=None):
+        s = self.store
+        ids, w, ex, rot = self.route(h, slot, grouped=scratch is not None)
+        if scratch is not None or (len(h) > 1 and not s.resident and not s.cpu_cold_compute):
+            return self._prefill(ids, w, ex, rot, scratch)
         if s.resident:
             if masks is None:
                 s.token_visits += len(h)
@@ -571,7 +674,14 @@ class _MoE:
                 s._resident_masks.append(ex)
             else:
                 masks.append(ex)
-            return self._project(rot, Visit(s.pinned[self.layer], s.arena, ids, []), w)
+            if len(h) <= RESIDENT_CHUNK:
+                return self._project(rot, Visit(s.pinned[self.layer], s.arena, ids, []), w)
+            parts = []
+            for start in range(0, len(h), RESIDENT_CHUNK):
+                end = min(start + RESIDENT_CHUNK, len(h))
+                visit = Visit(s.pinned[self.layer], s.arena, ids[start * self.k : end * self.k], [])
+                parts.append(self._project(rot[:, start:end], visit, w[start:end]))
+            return torch.cat(parts)
 
         routes = self.pack_routes(ids, w, ex)
         outputs = []
@@ -686,6 +796,29 @@ class _Layer:
                 )
                 self.kv.append((static.contiguous(), dense(key + "weight_proj")))
 
+    def approx_q(self, h, blocks, pos, messages=None):
+        """Project just the first (query) matrix for global KV lookahead."""
+        c = self.cfg
+        if self.attn_q is None:
+            qin = rms_norm(h, self.ln[0], c.rms_norm_eps)
+        else:
+            qin = _block(
+                self.attn_q[:1], blocks + [h], self.ln[:1] if messages is None else None, c.rms_norm_eps,
+            )[0]
+        if messages is not None:
+            gates = tuple(w[:1] for w in self.qkv_gate)
+            qin = _message_inputs(qin[None], messages[:1], gates, self.ln[:1], c.rms_norm_eps)[0]
+        stage = self.inputs
+        j = stage.order.index(0)
+        fmt, m, codes, scales, table = stage.specs[j]
+        rot = rht_in_stack(qin[None], stage.signs[j : j + 1])[0]
+        q = packed_gemv(rot, codes, scales, fmt, m, c.hidden_size, table)
+        for idx, signs in stage.outputs:
+            if idx == 0:
+                q = rht_out(q, signs)
+        return q_post(q, self.q_scale, pos, c.qk_l2_clip_threshold,
+                      c.log_scaling_alpha, c.log_scaling_n_floor, True)[0]
+
     def _attention(self, qin, kin, vin, pos, cache, slot):
         c = self.cfg
         q, k, v, rel, gate = self.inputs(qin, kin, vin, qin, qin)
@@ -695,7 +828,13 @@ class _Layer:
         end = cache.seq_len + t
         window = c.sliding_window_size if self.local else 0
         args = (c.log_scaling_alpha, c.log_scaling_n_floor, not self.local)
-        if q.is_cuda and t == 1:
+        if q.is_cuda and cache.slot_family[slot] != "fp16":
+            q = q_post(q, self.q_scale, pos, c.qk_l2_clip_threshold, *args)
+            attn = cache.attend(
+                slot, pos, t == 1, q, k, v, rel, qin, self.rel_scale, self.proj, self.sink,
+                dyn=(kin, vin, *self.kv),
+            )
+        elif q.is_cuda and t == 1:
             q = q_post(q, self.q_scale, pos, c.qk_l2_clip_threshold, *args)
             ring = cache.slot_ring[slot]
             kw = (
@@ -841,7 +980,7 @@ class _Loop:
         self.h = rms_norm(embedding, model.embed_norm, model.cfg.rms_norm_eps)
         self.blocks = []
 
-    def before(self, i, slot, repeat):
+    def before(self, i, slot, repeat, ahead=None):
         start = self.model.cfg.loop_start
         if i == start:
             if not repeat:
@@ -849,6 +988,14 @@ class _Loop:
             else:
                 self.previous = self.blocks[len(self.saved) + 1 :] + [self.h]
                 self.h, self.blocks = self.initial, self.saved
+        if ahead is not None:
+            target, next_slot, next_pass = ahead
+            # Pass restarts replace both residual and message sources.
+            if next_pass == repeat and target == i + 2 and self.cache.k2v1_slots[next_slot] is not None:
+                msgs = _block(self.model.messages[target - start], self.previous) if repeat else None
+                self.cache.maybe_k2v1_prefetch(
+                    self.model.layers[target], next_slot, self.h, self.blocks, self.pos, msgs,
+                )
         msg = _block(self.model.messages[i - start], self.previous) if repeat else None
         self.h, self.blocks, x = self.model.layers[i].before_moe(
             self.h, self.blocks, self.pos, self.cache, slot, msg
@@ -863,6 +1010,70 @@ class _Loop:
         return _block(m.final, self.blocks + [self.h], m.norm, m.cfg.rms_norm_eps)[
             0, -1
         ]
+
+
+class _HybridGraph:
+    """Capture up to each host-managed KV operation, then resume at a fixed address."""
+
+    def __init__(self, pool, cache):
+        self.pool = pool
+        self.cache = weakref.proxy(cache)  # The cache owns the graph.
+        self.steps = []
+
+    def __getattr__(self, name):
+        return getattr(self.cache, name)
+
+    def capture_begin(self):
+        self.segment = torch.cuda.CUDAGraph()
+        self.segment.capture_begin(pool=self.pool)
+
+    def capture_end(self):
+        self.segment.capture_end()
+        self.steps.append(self.segment.replay)
+
+    def _eager(self, operation):
+        self.capture_end()
+        self.steps.append(operation)
+        self.capture_begin()
+
+    def maybe_k2v1_prefetch(self, layer, slot, *args):
+        cache = self.cache
+        if cache.capacity > cache.k2v1_slots[slot].lru_slots:
+            self._eager(lambda: cache.maybe_k2v1_prefetch(layer, slot, *args))
+
+    # Run the cache's normal static projections and quantization in the graph.
+    # Dispatch only the part that needs the live cache to the host.
+    attend = Inkling2Cache.attend
+
+    def _decode_k2v1(self, slot, pos, q, *args):
+        cache = self.cache
+        result = torch.empty_like(q, dtype=torch.float32)
+        self._eager(lambda: result.copy_(cache._decode_k2v1(slot, pos, q, *args)))
+        return result
+
+    def replay(self):
+        for step in self.steps:
+            step()
+
+
+def _warmup_kv(scratch, cache):
+    """Seed one private global slot. Repeated dummy visits can overwrite the same position."""
+    from runtime_cuda.inkling.k2v1_cache import CudaK2V1Slot
+
+    source = next(ks for ks in cache.k2v1_slots if ks is not None)
+    # Match the exact and compressed split counts without cloning a long prompt.
+    length = min(cache.seq_len, 32768)
+    dummy = CudaK2V1Slot(
+        n_kv=source.n_kv, head_dim=source.head_dim, capacity=max(64, length + 2), device=source.device,
+        lru_slots=min(source.lru_slots, max(64, length + 2)), n_sinks=source.n_sinks,
+        recent_protect=source.recent_protect, prefetch_topk=source.prefetch_topk,
+    )
+    dummy._ensure_capacity(length + 2)
+    dummy.host_q8_kv[:length].zero_()
+    dummy.host_q8_sc[:length].zero_()
+    dummy.kv_len = scratch.seq_len = length
+    dummy._rebuild_lru_from_host()
+    scratch.k2v1_slots = [dummy if ks is not None else None for ks in cache.k2v1_slots]
 
 
 class _DecodeGraph:
@@ -885,19 +1096,26 @@ class _DecodeGraph:
             # only position zero. Never warm up against the prompt's cache.
             scratch = copy(cache)
             scratch.pos = torch.zeros_like(cache.pos)
-            scratch.kv = [
-                torch.zeros_like(
-                    kv[:, :, : 16 + kv.size(2) % 16],
-                    memory_format=torch.contiguous_format,
-                )
-                for kv in cache.kv
-            ]
+            for name in ("kv", "scales", "k_buf", "k_sc", "v_buf", "v_sc"):
+                dim = 2 if name in ("kv", "scales") else 1
+                buffers = []
+                for buf in getattr(cache, name):
+                    if buf is None:
+                        buffers.append(None)
+                    else:
+                        n = min(buf.size(dim), 16 + buf.size(dim) % 16)
+                        buffers.append(torch.zeros_like(buf.narrow(dim, 0, n), memory_format=torch.contiguous_format))
+                setattr(scratch, name, buffers)
             scratch.conv_state = [
                 [torch.zeros_like(x) for x in slot] for slot in cache.conv_state
             ]
+            scratch.seq_len = 0
+            if cache.uses_two_tier_kv:
+                _warmup_kv(scratch, cache)
             for _ in range(2):
                 scratch.pos.zero_()
                 self._build(model, scratch)
+                scratch.seq_len += 1
             self.stream.synchronize()
             del scratch
             self.pool = torch.cuda.graph_pool_handle()
@@ -905,14 +1123,18 @@ class _DecodeGraph:
         current.wait_stream(self.stream)
 
     @contextmanager
-    def _capture(self):
+    def _capture(self, cache=None):
         if self.pool is None:
             yield None
             return
         # Capture on one already-warmed stream. torch.cuda.graph's context
         # manager synchronizes and empties the allocator at every entry.
-        graph = torch.cuda.CUDAGraph()
-        graph.capture_begin(pool=self.pool)
+        if cache is not None and cache.uses_two_tier_kv:
+            graph = _HybridGraph(self.pool, cache)
+            graph.capture_begin()
+        else:
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(pool=self.pool)
         try:
             yield graph
         finally:
@@ -921,9 +1143,10 @@ class _DecodeGraph:
     def _build(self, model, cache):
         s, head = model.store, model.lm_head
         if self.resident:
-            with self._capture() as self.graph:
+            with self._capture(cache) as self.graph:
                 masks = []
-                h = model._body(self.input, cache, cache.pos, masks)
+                active = self.graph if isinstance(self.graph, _HybridGraph) else cache
+                h = model._body(self.input, active, cache.pos, masks)
                 self.logits = head(h)
                 expanded = torch.cat(masks).sum()
                 if self.pool is not None:
@@ -935,10 +1158,16 @@ class _DecodeGraph:
         # reuse temporary storage once the last consumer has been recorded.
         for v, (i, slot, repeat) in enumerate(model.schedule):
             moe = model.layers[i].moe
-            with self._capture() as pre:
+            ahead = model.schedule[v + 2] if cache.uses_two_tier_kv and v + 2 < len(model.schedule) else None
+            hybrid = cache.uses_two_tier_kv and (
+                cache.k2v1_slots[slot] is not None or (ahead and cache.k2v1_slots[ahead[1]] is not None)
+            )
+            with self._capture(cache if hybrid else None) as pre:
                 if v == 0:
                     state = _Loop(model, self.input, cache, cache.pos)
-                x = state.before(i, slot, repeat)
+                state.cache = pre if isinstance(pre, _HybridGraph) else cache
+                x = state.before(i, slot, repeat, ahead)
+                state.cache = cache
                 ids, weights, expand, rot = moe.route(x, slot)
                 routes = moe.pack_routes(ids, weights, expand)
             fixed = Visit(s.pinned[i], s.arena, s.desc_dev, [])
@@ -1024,6 +1253,7 @@ class Inkling2StackedCUDA:
         head_topk=2048,
         gate_kind="energy",
         gate_value=0.9,
+        global_kv_mode: str | None = None,
     ):
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
@@ -1031,6 +1261,8 @@ class Inkling2StackedCUDA:
             raise RuntimeError(
                 "CUDA unavailable. Use device='cpu' for reference tests."
             )
+        requested = _default_global_kv_mode(global_kv_mode)
+        self.global_kv_mode = requested if self.cuda else "fp16"
         self._stack = ExitStack()
         root = self.root = Path(bundle)
         m = self.manifest = json.loads((root / "manifest.json").read_text())
@@ -1145,22 +1377,24 @@ class Inkling2StackedCUDA:
         for layer in self.layers:
             layer.moe.gate(kind, value)
 
-    def make_cache(self, capacity=1024):
+    def make_cache(self, capacity=1024, prefill_chunk: int | None = None):
         c = self.cfg
         if capacity < 1:
             raise ValueError("cache capacity must be positive")
+        chunk = prefill_size(prefill_chunk, capacity, 512)
         if self.cuda:
+            mode = resolve_inkling_cuda_kv_mode(c, capacity, self.device, chunk, self.global_kv_mode)
+            if mode == "k2v1":
+                chunk = prefill_size(prefill_chunk, capacity, 2048)
             return Inkling2Cache(
-                c,
-                capacity,
-                self.device,
-                global_kv_mode="fp16",
-                shared_loop_kv=False,
-                prefill_chunk=_PREFILL_CHUNK,
+                c, capacity, self.device, global_kv_mode=mode, shared_loop_kv=False, prefill_chunk=chunk,
             )
         kv_dim = c.num_key_value_heads * c.head_dim
         return SimpleNamespace(
             capacity=capacity,
+            global_kv_mode="fp16",
+            uses_two_tier_kv=False,
+            prefill_chunk=chunk,
             seq_len=0,
             kv=torch.zeros(
                 c.total_visits,
@@ -1181,9 +1415,16 @@ class Inkling2StackedCUDA:
 
     def _body(self, embedding, cache, pos, masks=None):
         state = _Loop(self, embedding, cache, pos)
-        for i, slot, repeat in self.schedule:
-            x = state.before(i, slot, repeat)
-            state.after(i, slot, self.layers[i].moe(x, slot, masks))
+        scratch = None
+        if embedding.is_cuda and len(embedding) >= GEMM_MIN_TOKENS and (
+            self.store.resident or not self.store.cpu_cold_compute
+        ):
+            scratch = embedding.new_empty((2 * self.cfg.intermediate_size, self.cfg.hidden_size), dtype=torch.float16)
+        lookahead = cache.uses_two_tier_kv and len(embedding) == 1
+        for visit, (i, slot, repeat) in enumerate(self.schedule):
+            ahead = self.schedule[visit + 2] if lookahead and visit + 2 < len(self.schedule) else None
+            x = state.before(i, slot, repeat, ahead)
+            state.after(i, slot, self.layers[i].moe(x, slot, masks, scratch))
         return state.final()
 
     def _hidden(self, ids, cache):
@@ -1201,18 +1442,25 @@ class Inkling2StackedCUDA:
         return h
 
     @torch.no_grad()
-    def _last(self, ids, cache):
+    def _last(self, ids, cache, prefill_chunk: int | None = None):
         if not len(ids) or cache.seq_len + len(ids) > cache.capacity:
             raise ValueError("empty input or cache capacity exceeded")
-        try:
-            for start in range(0, len(ids), _PREFILL_CHUNK):
-                h = self._hidden(ids[start : start + _PREFILL_CHUNK], cache)
+        chunk = prefill_size(prefill_chunk, len(ids), cache.prefill_chunk)
+        if self.cuda and chunk > cache.prefill_chunk and any(cache.slot_ring):
+            # A separately allocated cache may have a smaller sliding ring.
+            chunk = cache.prefill_chunk
+        storage = cache.prefill_storage(len(ids)) if cache.uses_two_tier_kv and len(ids) > 1 else nullcontext()
+        with storage:
+            for start in range(0, len(ids), chunk):
+                try:
+                    h = self._hidden(ids[start : start + chunk], cache)
+                finally:
+                    # Bound the queue of transfer events and resident route masks.
+                    self.store.finish_token()
             return self.lm_head(h), h
-        finally:
-            self.store.finish_token()
 
-    def prefill(self, ids, cache):
-        return self._last(ids, cache)[0]
+    def prefill(self, ids, cache, prefill_chunk: int | None = None):
+        return self._last(ids, cache, prefill_chunk)[0]
 
     @torch.no_grad()
     def prepare_decode(self, cache):
@@ -1322,6 +1570,8 @@ class Inkling2StackedCUDA:
     def memory_report(self, cache=None):
         s = self.store
         host = s.host_bytes + self.embed.host_bytes + self.lm_head.host_bytes
+        if self.cuda and cache is not None:
+            host += cache.kv_host_bytes()
         return {
             "cuda_allocated_mb": torch.cuda.memory_allocated(self.device) / 1e6
             if self.cuda
@@ -1360,9 +1610,9 @@ class Inkling2StackedCUDA:
 
 def stream_stacked_cuda(
     model, prompt_ids, *, max_tokens, eos_ids=(), blocked_token=None, temperature=0.0,
-    top_p=1.0, top_k=0, seed=None, stats_out=None,
+    top_p=1.0, top_k=0, seed=None, stats_out=None, prefill_chunk: int | None = None,
 ) -> Iterator[int]:
-    """Stream from prefill and subsequent CUDA graph replays, including the stop token."""
+    """Emit the first token after any graph setup so decode timing starts warm."""
     from runtime_cuda.qwen4.model import _sample_next
 
     if not len(prompt_ids):
@@ -1379,15 +1629,15 @@ def stream_stacked_cuda(
             generator.seed()
         else:
             generator.manual_seed(seed)
-    cache = model.make_cache(len(prompt_ids) + max_tokens)
+    cache = model.make_cache(len(prompt_ids) + max_tokens, prefill_chunk=prefill_chunk)
     # The embedding and output head both use the store's read and transfer counters.
     if stats_out is not None:
         before = model.store.telemetry()
     emitted = 0
-    prefill_seconds = 0.0
+    prefill_seconds = graph_setup_seconds = 0.0
     try:
         start = time.perf_counter()
-        logits = model.prefill(prompt_ids, cache)
+        logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
         while True:
             if blocked_token is not None and 0 <= blocked_token < logits.numel():
                 # Never mask the graph's persistent output buffer in place.
@@ -1396,6 +1646,11 @@ def stream_stacked_cuda(
             token = _sample_next(logits, temperature, top_p, top_k, generator=generator)
             if not emitted:
                 prefill_seconds = time.perf_counter() - start
+                if max_tokens > 1 and model.cuda:
+                    setup = time.perf_counter()
+                    model.prepare_decode(cache)
+                    torch.cuda.current_stream(model.device).synchronize()
+                    graph_setup_seconds = time.perf_counter() - setup
             emitted += 1
             yield token
             if emitted == max_tokens or token in eos:
@@ -1410,6 +1665,8 @@ def stream_stacked_cuda(
 
             stats_out.update(
                 prefill_seconds=prefill_seconds,
+                graph_setup_seconds=graph_setup_seconds,
+                global_kv_mode=cache.global_kv_mode,
                 memory_preset=getattr(model, "active_memory_preset", None),
                 peak_gb=torch.cuda.max_memory_allocated(model.device) / 1e9 if model.cuda else 0.0,
                 ssd_mb_per_tok=delta("ssd_bytes_read") / max(1, emitted) / 1e6,

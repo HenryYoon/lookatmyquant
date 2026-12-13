@@ -14,17 +14,19 @@ from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
+from runtime_cuda.inkling.stacked.prefill import GEMM_MIN_PAIRS, GEMM_MIN_TOKENS, PAIR_CHUNK, expert_batches
 from runtime_mlx.inkling.fast_kernels import (
     DenseStage,
+    _has_mpp,
     build_rtr_multitable,
     moe_wsum_sconv4_res_fused,
     rht_in_2304_fast,
     swiglu_rht_1152_fast,
 )
 from runtime_mlx.inkling.kernels import rht_apply_in, trellis_matvec
-from runtime_mlx.inkling.model import softcap, softcapped_swiglu
+from runtime_mlx.inkling.model import batched_matvec, softcap, softcapped_swiglu
 
-from .rtr0p5_metal import dual_swiglu_rht, route_top8, stacked_moe_matvec
+from .rtr0p5_metal import decode_expert_f16, dual_swiglu_rht, route_top8, stacked_moe_matmul, stacked_moe_matvec
 
 
 class _Records:
@@ -491,7 +493,7 @@ class _ArenaPool:
         self.slack = 4 * (k + 2 * ((k + 3) // 4)) if prefetch and not resident else 0
         self.arena = mx.empty((units + self.slack) * (self.unit // 4), mx.uint32)
         mx.eval(self.arena)
-        self.max_tokens = max(1, units // (5 * k))
+        self.demand_units = units
         self.data = memoryview(self.arena).cast("B")
         self.address = ctypes.addressof(ctypes.c_char.from_buffer(self.data))
         if resident:
@@ -705,8 +707,7 @@ class StackedConditionalStore(_Records):
         count = round(hot_fraction * energy.size)
         self.sizes = tuple(dt.itemsize for dt in self.dtypes)
         self.resident = (
-            cfg.use_fast_metal
-            and count == energy.size
+            count == energy.size
             and self.sizes[1] * energy.size <= min(cache_bytes, 2**34)
             and self.sizes[1] % 16 == 0
         )
@@ -1073,6 +1074,10 @@ def expand_mask(weights, kind, value):
     raise ValueError(f"unknown gate {kind}")
 
 
+# Two experts fit the four FP16 projections in 64 MB, even if both expand.
+_MATRIX_BATCH = 2
+
+
 class StackedConditionalMoE:
     """Route once. Both sides of the activation use the same expanded slots."""
 
@@ -1110,8 +1115,15 @@ class StackedConditionalMoE:
             )
         self.params = mx.array(values, mx.float32)
 
+    def _scores(self, flat):
+        if len(flat) == 1:
+            return flat @ self.router.T
+        # Use batched matrix-vector products. On M5 the equivalent matrix
+        # product rounds FP32 inputs to TF32 and can change the chosen experts.
+        return batched_matvec(flat, self.router)
+
     def route(self, flat):
-        scores = mx.sigmoid(flat.astype(mx.float32) @ self.router.T)
+        scores = mx.sigmoid(self._scores(flat.astype(mx.float32)))
         ids = mx.argsort(-(scores + self.bias), axis=-1)[:, : self.k]
         raw = mx.take_along_axis(scores, ids, axis=-1)
         weights = raw / (mx.sum(raw, axis=-1, keepdims=True) + 1e-20) * self.cfg.route_scale
@@ -1120,26 +1132,146 @@ class StackedConditionalMoE:
         ids = mx.take_along_axis(ids, order, axis=-1)
         return ids, weights, expand_mask(weights, self.gate_kind, self.gate_value)
 
-    def _experts(self, ids, expand, xb, xr, *, fast):
+    def _grouped(self, ids, expand, xb, xr, *, fast, tree=False):
         store = self.store
-        ids, expand = np.asarray(ids), np.asarray(expand)
-        if len(ids) == 1:
-            return self._project(xb, xr, store.descriptors(self.layer, ids, expand), fast)
-        chunk = store.pool.max_tokens
-        results = []
-        for start in range(0, len(ids), chunk):
-            if start:
-                mx.eval(results[-1])  # prefill can reuse transient slots between chunks
-            sl = slice(start, start + chunk)
-            packed = store.descriptors(self.layer, ids[sl], expand[sl])
-            results.append(self._project(xb[sl], xr[sl], packed, fast))
-        return results[0] if len(results) == 1 else mx.concatenate(results)
+        routes, masks = np.asarray(ids), np.asarray(expand)
+        hot = store.hot[self.layer]
+        units = store.pool.demand_units
+        if store.resident:
+            pin, arena, full = store.descriptors(self.layer, routes, masks)
+            units = 5 * len(hot)
+        else:
+            store.token_visits += len(ids)
+        pieces, indices = [], []
+        pipeline = store.prefetch_enabled and fast and not tree and len(ids) >= 64
+        if pipeline:
+            units = min(units, store.pool.slack)
+        batches = list(expert_batches(routes, masks, hot, units))
+        for group, (eids, needs, pairs, rows) in enumerate(batches):
+            counts = np.bincount(rows)
+            starts = np.cumsum(counts) - counts
+            expanded = masks.ravel()[pairs]
+            if store.resident:
+                desc = full[mx.array(pairs[starts])]
+            else:
+                pin, arena, desc = store._stream_descriptors(self.layer, eids, needs, 0)
+                if pipeline and group + 1 < len(batches):
+                    store.start_prefetch(self.layer, *batches[group + 1][:2])
+                # Reuse within a reservation counts as a hit.
+                pinned = int(hot[eids][rows].sum() - hot[eids].sum())
+                extra = int(expanded.sum()) - sum(needs)
+                store.base_pinned_hits += pinned
+                store.base_lru_hits += len(pairs) - len(eids) - pinned
+                store.expanded += extra
+                store.res_lru_hits += extra
 
-    def _project(self, xb, xr, packed, fast):
+            large = (counts >= GEMM_MIN_PAIRS) & (len(ids) >= GEMM_MIN_TOKENS and not tree)
+            tail = np.flatnonzero(~large[rows])
+            first = len(pieces)
+            for start in range(0, len(tail), PAIR_CHUNK):
+                sl = tail[start : start + PAIR_CHUNK]
+                ix = pairs[sl]
+                tok = mx.array(ix // self.k)
+                sub = desc[mx.array(rows[sl])]
+                sub[:, 2] = mx.array(expanded[sl])
+                pieces.append(self._project(xb[tok], xr[tok], (pin, arena, sub), fast, x_div=1))
+                indices.append(ix)
+            if not large.any():
+                mx.eval(*pieces[first:])
+                continue
+
+            n_exp = np.bincount(rows[expanded], minlength=len(eids))
+            if fast and _has_mpp():
+                # Most experts fit one matrix tile. Limit a launch to 1,024
+                # pairs and keep the decoded weights in threadgroup memory.
+                for tile in (64, 128):
+                    batch = np.flatnonzero(large & (counts <= tile))
+                    large[batch] = False
+                    for start in range(0, len(batch), 1024 // tile):
+                        selected = batch[start:start + 1024 // tile]
+                        sizes = counts[selected]
+                        units = np.stack((selected, sizes.cumsum() - sizes, sizes, n_exp[selected]), axis=1)
+                        ix = np.concatenate([pairs[starts[e]:starts[e] + counts[e]] for e in selected])
+                        tok = mx.array(ix // self.k)
+                        args = pin, arena, desc, *self.luts, mx.array(units.astype(np.uint32)), tile
+                        gu = stacked_moe_matmul(xb[tok], xr[tok], *args, 2 * self.cfg.intermediate_size,
+                                                store.offsets["gu"])
+                        dn = stacked_moe_matmul(*self._activate(gu, True), *args, self.cfg.hidden_size,
+                                                store.offsets["dn"])
+                        mx.async_eval(dn)
+                        pieces.append(dn)
+                        indices.append(ix)
+
+            # Decode wider matrices once across all token tiles. Independent
+            # shapes keep the arithmetic stable across arena sizes.
+            flush = _MATRIX_BATCH if fast and _has_mpp() else 1
+            for j, e in enumerate(np.flatnonzero(large)):
+                ix = pairs[starts[e]:starts[e] + counts[e]]
+                tok = mx.array(ix // self.k)
+                dn = self._matmul(xb[tok], xr[tok], (pin, arena, desc[e:e + 1]), int(n_exp[e]), fast)
+                indices.append(ix)
+                pieces.append(dn)
+                if (j + 1) % flush == 0:
+                    mx.eval(*pieces[-flush:])
+            mx.eval(*pieces[first:])
+        # One gather restores router order without repeatedly copying a full [T*k, H] array.
+        inverse = np.empty(routes.size, dtype=np.int32)
+        inverse[np.concatenate(indices)] = np.arange(routes.size, dtype=np.int32)
+        return mx.concatenate(pieces)[mx.array(inverse)]
+
+    def _matmul(self, xb, xr, packed, expanded, fast):
+        pin, arena, desc = packed
+        mpp = fast and _has_mpp()
+        if mpp:
+            tile = 64
+            starts = np.arange(0, len(xb), tile)
+            units = mx.array(np.stack((np.zeros_like(starts), starts, np.minimum(tile, len(xb) - starts),
+                                       np.clip(expanded - starts, 0, tile)), axis=1).astype(np.uint32))
+
+        def project(side, x, r, m):
+            offsets = self.store.offsets[side]
+            n = x.shape[-1]
+
+            def decode(index):
+                return decode_expert_f16(pin, arena, desc, self.luts[index], m, n, offsets, index == 1, scaled=False)
+
+            def multiply(inputs, weight, scales):
+                # Preserve the FP32 accumulator through the row scale, as
+                # in the Metal tensor kernel. Half values fit exactly in TF32.
+                w = weight.astype(mx.float32).T
+                if inputs.dtype == mx.float16:
+                    return (inputs.astype(mx.float32) @ w) * scales
+                # FP32 rotations can lose enough precision in TF32 to flip
+                # routing decisions. Two half-precision parts retain the low bits.
+                hi = inputs.astype(mx.float16).astype(mx.float32)
+                lo = (inputs - hi).astype(mx.float16).astype(mx.float32)
+                return (hi @ w + lo @ w) * scales
+
+            base = decode(0)
+            res = decode(1) if expanded else base
+            if mpp:
+                return stacked_moe_matmul(x, r, *packed, base[0], res[0], units, tile, m, offsets, decoded=True)
+            y = multiply(x, *base)
+            if expanded:
+                z = multiply(r[:expanded], *res)
+                if expanded == len(x):
+                    return y + z
+                y = mx.concatenate((y[:expanded] + z, y[expanded:]))
+            return y
+
+        gu = project("gu", xb, xr, 2 * self.cfg.intermediate_size)
+        return project("dn", *self._activate(gu, fast), self.cfg.hidden_size)
+
+    def _project(self, xb, xr, packed, fast, x_div=None):
         store, cfg = self.store, self.cfg
         gu = stacked_moe_matvec(
-            xb, xr, *packed, *self.luts, 2 * cfg.intermediate_size, store.offsets["gu"], self.k
+            xb, xr, *packed, *self.luts, 2 * cfg.intermediate_size, store.offsets["gu"], x_div or self.k
         )
+        mid = self._activate(gu, fast)
+        return stacked_moe_matvec(*mid, *packed, *self.luts, cfg.hidden_size, store.offsets["dn"])
+
+    def _activate(self, gu, fast):
+        cfg = self.cfg
         if fast and self.base_only:
             # No slot can read the residual input. Use the release single-sign
             # activation and pass its result in both argument positions.
@@ -1150,27 +1282,32 @@ class StackedConditionalMoE:
         else:
             act = softcapped_swiglu(gu, cfg.mlp_gate_softcap, cfg.mlp_up_softcap)
             mid = [rht_apply_in(act, self.signs[k, "dn"]) for k in (0, 1)]
-        return stacked_moe_matvec(*mid, *packed, *self.luts, cfg.hidden_size, store.offsets["dn"])
+        return mid
 
     def forward_fast_fused_prerot(self, h, xb, residual, conv, cache, cache_slot, T, tree_lag=None):
         flat = h.astype(mx.float32)
         store = self.store
         target = self.lookahead.get(cache_slot) if T == 1 else None
         ahead = (flat @ target[1].T, target[2]) if target is not None else None
+        grouped = T >= GEMM_MIN_TOKENS and tree_lag is None
         ids, weights, expand = route_top8(
-            flat @ self.router.T, self.bias, self.params, store.resident, lookahead=ahead
+            self._scores(flat), self.bias, self.params, store.resident and not grouped, lookahead=ahead
         )
-        if not store.resident:
+        if grouped or not store.resident:
             # This single fence also retires all readers of the previous
             # visit's slots. The residual rotation can stay lazy until MoE.
             mx.eval(ids, expand)
-        xr = xb if self.base_only else rht_in_2304_fast(flat, self.signs[1, "gu"], T=T)
-        if store.resident:
+        # Match the single-token reduction order before rounding to FP16.
+        xr = xb if self.base_only else rht_in_2304_fast(flat, self.signs[1, "gu"], T=T, match_decode=True)
+        prev = cache.get_conv_prev(cache_slot, 3, 2304)
+        if grouped or (T > 1 and not store.resident):
+            dn = self._grouped(ids, expand, xb, xr, fast=True, tree=tree_lag is not None)
+        elif store.resident:
             store.token_visits += T
             store.base_pinned_hits += self.k * T
             store._expansions.append(expand)
             dn = self._project(xb, xr, (store.pinned[self.layer], store.arena_u32, ids), True)
-        elif T == 1:
+        else:
             routes = memoryview(ids).tolist()
             masks = memoryview(expand).tolist()
             packed = store._stream_descriptors(self.layer, routes[0], masks[0], 1)
@@ -1178,9 +1315,6 @@ class StackedConditionalMoE:
                 store.start_prefetch(target[0], routes[1], masks[1])
                 weights = weights[:1]
             dn = self._project(xb, xr, packed, True)
-        else:
-            dn = self._experts(ids, expand, xb, xr, fast=True)
-        prev = cache.get_conv_prev(cache_slot, 3, 2304)
         out, new_prev, raw = moe_wsum_sconv4_res_fused(
             dn, weights, prev, conv, residual, T, tree_lag=tree_lag
         )
@@ -1196,7 +1330,11 @@ class StackedConditionalMoE:
         ids, weights, expand = self.route(x)
         mx.eval(ids, weights, expand)
         xb, xr = (rht_apply_in(x, self.signs[k, "gu"]) for k in (0, 1))
-        dn = self._experts(ids, expand, xb, xr, fast=False)
+        if len(x) >= GEMM_MIN_TOKENS or (len(x) > 1 and not self.store.resident):
+            dn = self._grouped(ids, expand, xb, xr, fast=False)
+        else:
+            packed = self.store.descriptors(self.layer, np.asarray(ids), np.asarray(expand))
+            dn = self._project(xb, xr, packed, False)
         result = mx.sum(dn.reshape(len(x), self.k, -1) * weights[..., None], axis=1)
         mx.eval(result)
         return result.reshape(hidden_states.shape)

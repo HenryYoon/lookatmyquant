@@ -16,6 +16,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+from runtime_cuda.inkling.stacked.prefill import GEMM_MIN_TOKENS, prefill_size
 from runtime_cuda.inkling.stacked.presets import resolve_stacked_preset
 from runtime_mlx.inkling import model as ink
 from runtime_mlx.inkling.fast_kernels import (
@@ -25,11 +26,9 @@ from runtime_mlx.inkling.fast_kernels import (
 )
 from runtime_mlx.inkling.k2v1_disk import TOKEN_RECORD_BYTES
 from runtime_mlx.inkling.k2v1_kernels import (
-    gqa_flash_sdpa_q8_slab,
     gqa_k2v1_lru_sdpa_fast,
     k2_lookahead_prob_score_fast,
     kv_q8_dequantize,
-    merge_q8_prefill_slabs,
 )
 from runtime_mlx.inkling.kernels import (
     lm_dense_matmul,
@@ -46,9 +45,16 @@ from .stacked_components import (
 )
 
 
+def _kv_mode(mode):
+    if mode in (None, "auto"):
+        return "fp16"
+    if mode not in ("fp16", "k2v1", "k2v1_disk"):
+        raise ValueError("Stacked Inkling on MLX supports --global-kv auto, fp16, k2v1 or k2v1_disk")
+    return mode
+
+
 def _config(raw, kv_mode):
-    if kv_mode not in ("fp16", "k2v1_disk"):
-        raise ValueError("kv_mode must be fp16 or k2v1_disk")
+    kv_mode = _kv_mode(kv_mode)
     text = raw.get("text_config", raw)
     kw = {f.name: text[f.name] for f in fields(ink.Inkling2Config) if f.name in text}
     for key, name in (
@@ -114,7 +120,7 @@ class StackedLinear:
 
     def __call__(self, x):
         if self.fmt == "fp16":
-            return mx.matmul(x, self.weight.T)
+            return ink.batched_matvec(x, self.weight)
         xr = rht_apply_in(x.reshape(-1, self.n), self.signs)
         if self.pad:
             xr = mx.pad(xr, [(0, 0), (self.pad, 0) if self.trellis else (0, self.pad)])
@@ -133,10 +139,10 @@ class StackedCache(ink.Inkling2Cache):
 
     def __init__(self, cfg):
         super().__init__(cfg)
-        # The release disk codec uses fixed 8x128 records, even in small tests.
-        if cfg.global_kv_mode == "k2v1_disk":
+        # The release Q8 codec uses fixed 8x128 records, even in small tests.
+        if cfg.global_kv_mode in ("k2v1", "k2v1_disk"):
             if cfg.num_key_value_heads > 8 or cfg.head_dim > 128:
-                raise ValueError("disk KV requires at most eight 128-wide KV heads")
+                raise ValueError("K2V1 requires at most eight 128-wide KV heads")
             if not self._fast:
                 self.lru_slots = min(128, self.lru_slots)
             self._fast = True
@@ -144,20 +150,40 @@ class StackedCache(ink.Inkling2Cache):
 
     def update_kv_f16(self, slot, kv_f16, is_sliding, **kwargs):
         result = super().update_kv_f16(slot, kv_f16, is_sliding, **kwargs)
-        # PackedDecoderLayer streams the complete global history for T > 8.
-        # The generic attend() path instead counts actual reads in _read_slab.
+        length = result[1]
         if (
             kwargs.get("layer_idx") is not None
             and not is_sliding
-            and self.cfg.global_kv_mode == "k2v1_disk"
-            and kv_f16.shape[2] > 8
+            and self.cfg.global_kv_mode in ("k2v1", "k2v1_disk")
+            and length == kv_f16.shape[2] > 8
         ):
-            length = result[1]
-            if length == kv_f16.shape[2]:
-                # No history to stream yet. Attend to this chunk before the
-                # disk codec loses precision. The append above still persists it.
-                return kv_f16, length, 0, length, False, None
-            self.slab_bytes_read += length * TOKEN_RECORD_BYTES
+            # Attend to the first chunk before quantization. The append
+            # above persists it without an immediate read back from disk.
+            return kv_f16, length, 0, length, False, None
+        return result
+
+    def k2v1_attention(self, slot, q, rel, proj_t, q_in, sink_w, length, q_pos0, tree_depth=None, tree_mask=None):
+        # Use identical Q8 chunks and reduction order across both backing stores.
+        data, scales, cap = self.kv_q8_i8[slot], self.kv_q8_sc[slot], self.kv_cap[slot]
+        if len(q) > 8 and tree_depth is None:
+            def read(start, n):
+                return data, scales, cap, start
+
+            return self._q8_prefill(read, q, rel, proj_t, q_in, sink_w, length, q_pos0)
+        if length <= self.lru_slots:
+            # Before eviction all Q8 positions are exact, with an identity map.
+            positions = mx.arange(length, dtype=mx.int32)
+            return gqa_k2v1_lru_sdpa_fast(
+                q, self.kv_k_u8[slot], self.kv_k_sc[slot], self.kv_v_u8[slot], self.kv_v_sc[slot],
+                data, scales, positions, length, positions, rel, proj_t, q_in, sink_w,
+                len(q), length, self.kv_start[slot], q_pos0, cap, cap,
+                tree_depth=tree_depth, tree_mask=tree_mask,
+            )
+        return super().k2v1_attention(slot, q, rel, proj_t, q_in, sink_w, length, q_pos0, tree_depth, tree_mask)
+
+    def disk_prefill(self, dslot, q, rel, proj_t, q_in, sink_w, length, q_pos0):
+        result = super().disk_prefill(dslot, q, rel, proj_t, q_in, sink_w, length, q_pos0)
+        self.slab_bytes_read += length * TOKEN_RECORD_BYTES
         return result
 
     def _append_fp16(self, slot, kv, sliding):
@@ -193,17 +219,24 @@ class StackedCache(ink.Inkling2Cache):
         t = q.shape[0]
         kv = mx.stack([k, v]).transpose(0, 2, 1, 3).astype(mx.float16)
         disk = not sliding and cfg.global_kv_mode == "k2v1_disk"
-        if disk:
+        if not sliding and cfg.global_kv_mode in ("k2v1", "k2v1_disk"):
             pad_h, pad_d = 8 - kv.shape[1], 128 - kv.shape[3]
             if pad_h or pad_d:
                 kv = mx.pad(kv, [(0, 0), (0, pad_h), (0, 0), (0, pad_d)])
             _, length, *_ = self.update_kv_f16(slot, kv, False)
-            dslot = self.kv_disk_lru[slot]
-            if cfg.use_fast_metal:
-                return self._disk_attention(slot, dslot, q, rel, proj, q_in, sink_w, length)
-            # Small test geometries use the same disk records and Metal Q8
-            # codec with the generic grouped attention implementation.
-            buf = kv_q8_dequantize(*self._read_slab(dslot, 0, length))
+            if disk:
+                dslot = self.kv_disk_lru[slot]
+                if cfg.use_fast_metal:
+                    return self._disk_attention(slot, dslot, q, rel, proj, q_in, sink_w, length)
+                exact = self._read_slab(dslot, 0, length)
+            else:
+                exact = self.kv_q8_i8[slot], self.kv_q8_sc[slot]
+                if cfg.use_fast_metal:
+                    return self.k2v1_attention(
+                        slot, q, rel, proj.T.astype(mx.float16), q_in, sink_w.astype(mx.float16), length, self.seq_len,
+                    )[None]
+            # Small geometries use the same codec with generic grouped attention.
+            buf = kv_q8_dequantize(*exact)
             buf = buf[:, : cfg.num_key_value_heads, :, : cfg.head_dim]
         else:
             buf, length = self._append_fp16(slot, kv, sliding)
@@ -224,11 +257,11 @@ class StackedCache(ink.Inkling2Cache):
                 )[None, :, :]
         keys, values = buf[:, :, :length, :].astype(mx.float32)
         d = mx.arange(t)[:, None] + length - t - mx.arange(length)[None, :]
-        logits = (rel @ proj).transpose(1, 0, 2)
+        logits = ink.batched_matvec(rel, proj.T).transpose(1, 0, 2)
         bias = logits[:, mx.arange(t)[:, None], mx.clip(d, 0, cfg.rel_extent - 1)]
         bias = mx.where((d >= 0) & (d < cfg.rel_extent), bias, 0.0)
         allowed = (d >= 0) & (d < cfg.sliding_window_size) if sliding else d >= 0
-        sinks = (q_in @ sink_w.T).transpose(0, 2, 1)[..., None]
+        sinks = ink.batched_matvec(q_in, sink_w).transpose(0, 2, 1)[..., None]
         return ink._gqa_sdpa_sinks(
             q.transpose(1, 0, 2)[None],
             keys[None],
@@ -245,14 +278,7 @@ class StackedCache(ink.Inkling2Cache):
         t = q.shape[0]
         pt, sw = proj.T.astype(mx.float16), sink_w.astype(mx.float16)
         if t > 8:
-            parts = []
-            for start in range(0, length, self.prefill_slab):
-                n = min(length - start, self.prefill_slab)
-                i8, sc = self._read_slab(dslot, start, n)
-                result = gqa_flash_sdpa_q8_slab(q, i8, sc, rel, pt, t, n, start, self.seq_len, n)
-                mx.eval(*result)  # release this slab before reading another
-                parts.append(result)
-            return merge_q8_prefill_slabs(parts, q_in, sw, t)[None, :, :]
+            return self.disk_prefill(dslot, q, rel, pt, q_in, sw, length, self.seq_len)[None]
         k, ks = self.kv_k_u8[slot], self.kv_k_sc[slot]
         v, vs = self.kv_v_u8[slot], self.kv_v_sc[slot]
         cap = self.kv_cap[slot]
@@ -553,6 +579,9 @@ def _process_memory():
 class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
     """Single-stream text generation. prefill/decode_step return last-token [V] logits."""
 
+    # Retaining the twelve loop layers in FP16 costs ~644 MB across passes.
+    _cache_loop_weights = False
+
     def __init__(
         self,
         bundle,
@@ -702,30 +731,43 @@ class Inkling2StackedMLX(ink.Inkling2LoopPackedMLX):
     def __exit__(self, *exc):
         self.close()
 
-    def _last(self, ids, cache, *, with_hidden=False):
+    def _last(self, ids, cache, *, with_hidden=False, prefill_chunk: int | None = None):
         if not len(ids):
             raise ValueError("prompt cannot be empty")
-        # Bound the live set of cold experts even for long prefills. Intermediate
-        # chunks populate the cache without paying the vocabulary projection.
-        chunk = 16
-        for start in range(0, len(ids), chunk):
-            last = start + chunk >= len(ids)
-            taps = (self.cfg.total_visits,) if last and with_hidden else ()
-            try:
-                result = self._forward_core(
-                    ids[start : start + chunk], cache, skip_logits=not last, tap_visits=taps
-                )
-                mx.eval(result[0])
-            except BaseException:
-                mx.synchronize()  # no outstanding GPU reader on a retry with a fresh cache
-                raise
-            finally:
-                self.store.finish_token()
+        default = 512 if self.cfg.global_kv_mode == "fp16" else (1024 if len(ids) < 32768 else 2048)
+        chunk = prefill_size(prefill_chunk, len(ids), default)
+        # Retain freed matrix and activation buffers for the next expert.
+        # The small decode allocator cache would repeatedly discard them.
+        old = mx.set_cache_limit(160_000_000) if self._fast and chunk >= GEMM_MIN_TOKENS else None
+        try:
+            for start in range(0, len(ids), chunk):
+                last = start + chunk >= len(ids)
+                taps = (self.cfg.total_visits,) if last and with_hidden else ()
+                try:
+                    result = self._forward_core(
+                        ids[start : start + chunk], cache, skip_logits=not last, tap_visits=taps
+                    )
+                    if chunk > 1:
+                        # Prefill attention reads Q8. Materialize the otherwise
+                        # lazy K2V1 writes now so they cannot retain FP16 history.
+                        if last and self._fast:
+                            cache.trim_sliding()
+                        mx.eval(result[0], *cache.state)
+                    else:
+                        mx.eval(result[0])
+                except BaseException:
+                    mx.synchronize()  # no outstanding GPU reader on a retry with a fresh cache
+                    raise
+                finally:
+                    self.store.finish_token()
+        finally:
+            if old is not None:
+                mx.set_cache_limit(old)
         logits = result[0][0, -1]
         return (logits, result[2][-1, 0]) if with_hidden else logits
 
-    def prefill(self, ids, cache):
-        return self._last(ids, cache)
+    def prefill(self, ids, cache, prefill_chunk: int | None = None):
+        return self._last(ids, cache, prefill_chunk=prefill_chunk)
 
     def decode_step(self, token_id, cache):
         return self._last([int(token_id)], cache)
@@ -845,8 +887,7 @@ def load_inkling_stacked(path, *, memory_preset=None, cache_mb=None, hot_fractio
     from runtime_cuda.inkling.stacked.tokenizer import ensure_chat_template
 
     path = Path(path)
-    if global_kv_mode not in (None, "fp16", "k2v1_disk"):
-        raise ValueError("Stacked Inkling on MLX supports --global-kv fp16 or k2v1_disk")
+    global_kv_mode = _kv_mode(global_kv_mode)
     preset = resolve_stacked_preset(
         json.loads((path / "manifest.json").read_text()), memory_preset=memory_preset,
         cache_mb=cache_mb, hot_fraction=hot_fraction, head_topk=head_topk, prefetch=prefetch,
@@ -855,7 +896,7 @@ def load_inkling_stacked(path, *, memory_preset=None, cache_mb=None, hot_fractio
     ensure_chat_template(getattr(tokenizer, "_tokenizer", tokenizer))
     model = Inkling2StackedMLX(
         path, hot_fraction=preset["hot_fraction"], cache_bytes=preset["cache_bytes"],
-        gate_kind=preset["gate_kind"], gate_value=preset["gate_value"], kv_mode=global_kv_mode or "fp16",
+        gate_kind=preset["gate_kind"], gate_value=preset["gate_value"], kv_mode=global_kv_mode,
         head_topk=preset["head_topk"], prefetch=preset["prefetch"],
     )
     model.active_memory_preset = preset["preset"]
@@ -873,7 +914,7 @@ def _stream_counts(model):
 
 def stream_stacked(
     model, prompt_ids, *, max_tokens, eos_ids=(), temp=0.0, top_p=1.0, top_k=0, seed=None,
-    max_thinking_tokens=None, stats_out=None,
+    max_thinking_tokens=None, stats_out=None, prefill_chunk: int | None = None,
 ) -> Iterator[list[int]]:
     """Yield raw tokens, including EOS, while retaining the model's warm expert cache."""
     from runtime_mlx.inkling.generate import FORCED_THINK_EXIT, _ThinkCapState
@@ -898,7 +939,7 @@ def stream_stacked(
     cache = model.make_cache()
     try:
         start = time.perf_counter()
-        logits = model.prefill(prompt_ids, cache)
+        logits = model.prefill(prompt_ids, cache, prefill_chunk=prefill_chunk)
         while True:
             token = next(forced, None)
             if token is None:
@@ -923,6 +964,7 @@ def stream_stacked(
         if stats_out is not None:
             end_disk, end_hits, end_requests = _stream_counts(model)
             stats_out.update(
+                global_kv_mode=model.cfg.global_kv_mode,
                 prompt_s=prompt_s, rounds_s=rounds_s, tokens=emitted, decode_tokens=max(0, emitted - 1),
                 memory_preset=getattr(model, "active_memory_preset", None),
                 mlx_peak_gb=mx.get_peak_memory() / 1e9,

@@ -11,7 +11,7 @@ _BUDGETS = {
     "1.6gb": (0.0, 1_000_000_000),
     "2.1gb": (0.0, 1_500_000_000),
     "3.4gb": (0.5, 2_000_000_000),
-    "all": (1.0, 0),
+    "all": (1.0, None),
     "d24": (0.25, 1_000_000_000),
 }
 STACKED_PRESET_NAMES = tuple(_BUDGETS)
@@ -32,6 +32,22 @@ def _cache_bytes(mb, default, name):
     if type(default) is not int or default < 0:
         raise ValueError(f"{name} bytes must be a non-negative integer")
     return default
+
+
+def _residual_bytes(manifest):
+    experts = manifest.get("experts", {})
+    size = experts.get("res_layout", {}).get("record_bytes")
+    energy = experts.get("expert_energy")
+    if size and energy:
+        return size * len(energy) * len(energy[0])
+    cfg = manifest.get("model_config", {})
+    cfg = cfg.get("text_config", cfg)
+    count = cfg.get("n_routed_experts") or cfg.get("num_experts")
+    if size and count and cfg.get("num_hidden_layers"):
+        return size * count * cfg["num_hidden_layers"]
+    # Metadata-only callers can resolve a preset before opening the files.
+    # Both stores allocate only the records that exist.
+    return 10_000_000_000
 
 
 def resolve_stacked_preset(
@@ -61,15 +77,21 @@ def resolve_stacked_preset(
         head_topk = entry.get("head_topk", 2048 if name == "d24" else entry.get("topk", 2048))
     if type(head_topk) is not int or head_topk < 1:
         raise ValueError("--head-topk must be a positive integer")
-    cpu_cache = entry.get("cpu_cache_bytes", 0 if preset_fraction >= 1 else _CPU_CACHE_BYTES)
-    if fraction == 1:
-        cpu_cache = 0
+    needed = _residual_bytes(manifest)
+    # The released all-resident preset encodes both caches as zero. Its
+    # residuals still need space, and a CLI override can re-enable streaming.
+    legacy_all = (name == "all" and preset_fraction == 1 and
+                  entry.get("cache_bytes") == entry.get("cpu_cache_bytes") == 0)
+    budgets = {} if legacy_all else entry
+    cache = _cache_bytes(cache_mb, budgets.get("cache_bytes", needed if cache is None else cache), "cache")
+    resident = fraction == 1 and cache >= needed
+    cpu_cache = 0 if resident else budgets.get("cpu_cache_bytes", _CPU_CACHE_BYTES)
     return {
         "preset": name,
         "gate_kind": entry.get("gate_kind", kind),
         "gate_value": float(entry.get("gate_value", value)),
         "hot_fraction": fraction,
-        "cache_bytes": _cache_bytes(cache_mb, entry.get("cache_bytes", cache), "cache"),
+        "cache_bytes": cache,
         "cpu_cache_bytes": _cache_bytes(cpu_cache_mb, cpu_cache, "cpu-cache"),
         "cpu_cold_compute": bool(cpu_cold_compute),
         "head_topk": head_topk,

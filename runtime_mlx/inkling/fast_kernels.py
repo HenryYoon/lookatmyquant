@@ -360,6 +360,7 @@ def rht_in_2304_fast(
     out_dtype=mx.float16,
     transpose_for_sg8: bool = False,
     pad_zero_row: bool = False,
+    match_decode: bool = False,
 ) -> mx.array:
     """Single-launch threadgroup Metal RHT-2304 (1 sign or N stacked signs, shared or split Q/K/V)."""
     required = 2304 * (5 if split_qkv else n_signs)
@@ -376,7 +377,7 @@ def rht_in_2304_fast(
     tr_t = T if transpose_for_sg8 else 0
     pz = pad_zero_row and tr_t == 0
     out_shape = (n_out // T, 2304, 8) if transpose_for_sg8 else (n_out + (1 if pz else 0), 2304)
-    if tr_t == 0 and n_out >= 64:
+    if tr_t == 0 and n_out >= 64 and not match_decode:
         kern = _make_rht2304_in_sg8_kernel(out_dtype == mx.float16, pz)
         return kern(
             inputs=[x.reshape(-1), signs.reshape(-1), _paley_b_flat(2304), xm, sm],

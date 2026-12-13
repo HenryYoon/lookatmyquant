@@ -28,8 +28,12 @@ class Engine:
             self.supports_sampling_filters = engine in ("qwen4", "lamq_torch", "inkling_stacked")
             if not self.supports_sampling_filters and (args.top_p != 1 or getattr(args, "top_k", 0)):
                 raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
-            if self.is_inkling and getattr(args, "prefill_chunk", -1) not in (-1, None):
-                raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, LAMQ or opgraph model")
+            self.supports_prefill_chunk = not self.is_inkling or engine == "inkling_stacked"
+            chunk = getattr(args, "prefill_chunk", -1)
+            if engine == "inkling_stacked" and chunk is not None and chunk < -1:
+                raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
+            if not self.supports_prefill_chunk and chunk not in (-1, None):
+                raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, stacked Inkling, LAMQ or opgraph model")
             self.ids = {}
             self.eos = eos_ids(self.model, self.tokenizer)
             if self.is_qwen4:
@@ -184,7 +188,7 @@ class Engine:
         if self.prompt_cache is not None and job.get("use_cache", True):
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
-        if not self.is_inkling:
+        if self.supports_prefill_chunk:
             stream_kw["prefill_chunk"] = getattr(self.args, "prefill_chunk", -1)
             if job.get("vision") is not None:
                 stream_kw["prepared_vision"] = job["vision"]

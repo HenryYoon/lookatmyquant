@@ -54,7 +54,71 @@ def _reference(xb, xr, pinned, arena, desc, base, res, m, offsets, div):
     return y
 
 
+def _decode_f16(buf, word_offset, code_off, scale_off, lut, m, n, out, residual):
+    if m <= 0 or n <= 0 or n % 64 or code_off % 4 or scale_off % 2:
+        raise ValueError("invalid stacked matrix layout")
+    if out is None:
+        out = buf.new_empty((m, n), dtype=torch.float16)
+    elif out.shape != (m, n) or out.dtype != torch.float16 or out.device != buf.device or out.stride(1) != 1:
+        raise ValueError("expected an FP16 output matrix with contiguous rows")
+    # Offsets in a descriptor are words. Offsets inside a record are bytes.
+    record = buf.view(-1)[word_offset:]
+    if buf.is_cuda:
+        if residual and lut.numel() == 4096:
+            lut = rtr_multitable(lut, 2, 2)
+        table = _pairs(lut).half().contiguous().view(torch.int32)
+        with torch.cuda.device(buf.device):
+            _unpack_f16[(triton.cdiv(m * n // 2, 256),)](
+                record, table, out, out.stride(0), code_off, scale_off, m, n, residual, 256,
+            )
+    else:
+        width = n // (16 if residual else 64)
+        codes = record[code_off // 4:][:m * width].reshape(m, width)
+        scales = record.view(torch.float16)[scale_off // 2:][:m]
+        if residual:
+            levels = lut if lut.numel() == 4096 else _pairs(lut)[:4096, 1]
+            w = levels.reshape(-1)[trellis_states(codes, n, 2, 1)]
+        else:
+            w = _pairs(lut)[rtr0p5_unpack(codes, n)].flatten(1)
+        out.copy_(w * scales[:, None])
+    return out
+
+
+def decode_rtr0p5_f16(buf, word_offset, code_off, scale_off, lut_base, m, n, out=None):
+    return _decode_f16(buf, word_offset, code_off, scale_off, lut_base, m, n, out, False)
+
+
+def decode_rtr2_f16(buf, word_offset, code_off, scale_off, lut_res_g2, m, n, out=None):
+    return _decode_f16(buf, word_offset, code_off, scale_off, lut_res_g2, m, n, out, True)
+
+
 if torch.cuda.is_available():
+
+    @triton.jit
+    def _unpack_f16(
+        RECORD, LUT, OUT, stride, CODE: tl.constexpr, SCALE: tl.constexpr,
+        M: tl.constexpr, N: tl.constexpr, RES: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = pair < M * N // 2
+        row, col = pair // (N // 2), pair % (N // 2)
+        # A window in the reversed bitstream supplies both adjacent values.
+        bits: tl.constexpr = 4 if RES else 1
+        width: tl.constexpr = N * bits // 64
+        start = (N // 2 - 1 - col) * bits
+        word, shift = start >> 5, start & 31
+        p = RECORD + CODE // 4 + row * width + word
+        lo = tl.load(p, valid, 0).to(tl.uint32)
+        hi = tl.load(p + 1, valid & (word + 1 < width), 0).to(tl.uint32)
+        window = (lo >> shift) | ((hi << (31 - shift)) << 1)
+        state = window & (16383 if RES else 1023)
+        v = tl.load(LUT + state)
+        a = (v & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+        b = (v >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        scale = tl.load(RECORD.to(tl.pointer_type(tl.float16)) + SCALE // 2 + row, valid, 0.)
+        dst = OUT + row * stride + 2 * col
+        tl.store(dst, a * scale, valid)
+        tl.store(dst + 1, b * scale, valid)
 
     @triton.jit
     def _dot_pairs(table, idx, x, col, valid):

@@ -98,6 +98,10 @@ def _rht_out_compiled(y: mx.array, signs_out_f32: mx.array, At: mx.array, B: mx.
 def rht_apply_in(x: mx.array, signs_f32: mx.array) -> mx.array:
     """Compute `x @ R_in.T` where `R_in = H * signs[None, :] / sqrt(n)`. Matches `pack_dense.back`."""
     n = x.shape[-1]
+    # For Sylvester matrices MLX has a direct FP32 transform. This avoids
+    # rounding the two factor products to TF32 on newer Metal devices.
+    if 1 < n <= 8192 and n & (n - 1) == 0:
+        return mx.hadamard_transform(x.astype(mx.float32) * signs_f32)
     A, _, _, Bt, inv_s = hadamard_factors_mx(n)
     return _rht_in_compiled(x, signs_f32, A, Bt, inv_s)
 
@@ -105,6 +109,8 @@ def rht_apply_in(x: mx.array, signs_f32: mx.array) -> mx.array:
 def rht_apply_out(y: mx.array, signs_out_f32: mx.array) -> mx.array:
     """Compute `y @ R_out` (for out_rot=True linears: W = R_out.T @ Q @ R_in => x @ W.T = ((x @ R_in.T) @ Q.T) @ R_out)."""
     m = y.shape[-1]
+    if 1 < m <= 8192 and m & (m - 1) == 0:
+        return mx.hadamard_transform(y.astype(mx.float32)) * signs_out_f32
     _, At, B, _, inv_s = hadamard_factors_mx(m)
     return _rht_out_compiled(y, signs_out_f32, At, B, inv_s)
 

@@ -13,6 +13,12 @@ from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
 from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
 
 
+PREFILL_CHUNK_HELP = (
+    "prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512). "
+    "Stacked Inkling uses -1 for automatic sizing and 0 for one pass up to 2048 tokens."
+)
+
+
 def add_lora_args(parser):
     parser.add_argument(
         "--adapter", action="append", default=None, metavar="PATH[:SCALE]",
@@ -356,8 +362,13 @@ def add_benchmark_command(sub):
     add_drafter_args(bench)
     add_lora_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
-    bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
-    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")
+    bench.add_argument(
+        "--global-kv", default=None,
+        help="Qwen4 supports auto, bf16, q8_0, q4_0 and host_q8. Inkling on CUDA defaults to auto "
+             "(fp16 or k2v1 by available GPU memory) and also accepts q8_0, q4_0 and lm formats. "
+             "Stacked Inkling on MLX supports auto, fp16, k2v1 and k2v1_disk.",
+    )
+    bench.add_argument("--prefill-chunk", type=int, default=None, help=PREFILL_CHUNK_HELP)
     add_qwen4_args(bench)
     add_stacked_args(bench)
     bench.add_argument("--check-telemetry", action="store_true")

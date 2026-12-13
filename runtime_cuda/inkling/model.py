@@ -18,6 +18,7 @@ import json
 import math
 import os
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -643,6 +644,194 @@ class Inkling2Cache:
                 total += ks.host_bytes()
         return total
 
+    def maybe_k2v1_prefetch(self, layer, target_slot, h_in, b_list, pos, target_msgs=None):
+        from .attention import k2_lookahead_prob_score
+
+        k2slot = self.k2v1_slots[target_slot]
+        if k2slot is None or k2slot.offloaded_prefill or k2slot.kv_len <= k2slot.lru_slots or k2slot.k2_buf is None:
+            return
+        assert self.prefill_slabs is not None
+        q_ap = layer.approx_q(h_in, b_list, pos, messages=target_msgs)
+        probs = k2_lookahead_prob_score(q_ap, k2slot.k2_buf, k2slot.k2_sc, k2slot.kv_len, rht_signs=self.rht_signs)
+        k_sel = min(k2slot.prefetch_topk, k2slot.kv_len)
+        top_idx = torch.topk(probs, k_sel, sorted=False).indices if k_sel < k2slot.kv_len else torch.arange(k2slot.kv_len, device=probs.device)
+        k2slot.start_prefetch(
+            top_idx.detach().cpu().numpy().astype(np.int32),
+            cur_len=k2slot.kv_len,
+            copy_stream=self.prefill_slabs.copy_stream,
+        )
+
+    def _q8_slabs(self, k2slot, q, q8_kv_c, q8_sc_c, rel_logits, pos, start_pos):
+        """Overlap copies of the next history slab with attention on the current one."""
+        from .attention import prefill_attention_q8_slab_online
+
+        if start_pos > 0:
+            assert self.prefill_slabs is not None
+            assert k2slot.host_q8_kv is not None and k2slot.host_q8_sc is not None
+            slab_sz = self.prefill_slab
+            slab_kv_pair, slab_sc_pair = self.prefill_slabs.ensure(start_pos)
+            copy_s = self.prefill_slabs.copy_stream
+            comp_s = torch.cuda.current_stream(q.device)
+            ranges = [(s0, min(start_pos, s0 + slab_sz)) for s0 in range(0, start_pos, slab_sz)]
+            ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
+            done_ev = [torch.cuda.Event(), torch.cuda.Event()]
+
+            def _enqueue_slab(buf_i: int, s0: int, s1: int, wait_done: bool) -> None:
+                slen = s1 - s0
+                with torch.cuda.device(q.device), torch.cuda.stream(copy_s):
+                    if wait_done:
+                        copy_s.wait_event(done_ev[buf_i])
+                    slab_kv_pair[buf_i][:slen].copy_(k2slot.host_q8_kv[s0:s1], non_blocking=True)
+                    slab_sc_pair[buf_i][:slen].copy_(k2slot.host_q8_sc[s0:s1], non_blocking=True)
+                    ready_ev[buf_i].record(copy_s)
+
+            # Ensure prior D2H writes landed on host before reading prefix slabs
+            copy_s.wait_stream(comp_s)
+            _enqueue_slab(0, ranges[0][0], ranges[0][1], wait_done=False)
+            for idx_r, (s0, s1) in enumerate(ranges):
+                bi = idx_r & 1
+                comp_s.wait_event(ready_ev[bi])
+                if idx_r + 1 < len(ranges):
+                    nxt_i = (idx_r + 1) & 1
+                    _enqueue_slab(nxt_i, ranges[idx_r + 1][0], ranges[idx_r + 1][1], wait_done=(idx_r >= 1))
+                yield prefill_attention_q8_slab_online(
+                    q, slab_kv_pair[bi], slab_sc_pair[bi], rel_logits, pos, s1 - s0, s0, self.cfg.rel_extent,
+                )
+                done_ev[bi].record(comp_s)
+        # The current chunk is already on the device.
+        yield prefill_attention_q8_slab_online(
+            q, q8_kv_c, q8_sc_c, rel_logits, pos, len(q), start_pos, self.cfg.rel_extent,
+        )
+
+    def _decode_k2v1(self, slot, pos, q, packed, rel, proj, sinks):
+        """Only the host LRU and attention over its changing extent need eager execution."""
+        from .attention import decode_attention_k2v1_twotier
+
+        ks = self.k2v1_slots[slot]
+        start = int(self.seq_len)
+        ks.append_chunk(start, *packed, update_lru=True, commit=self.canonical_slot[slot] == slot)
+        return decode_attention_k2v1_twotier(
+            q,
+            ks.lru_kv, ks.lru_sc, ks.lru_pos_gpu, ks.n_lru_used,
+            ks.k2_buf, ks.k2_sc, ks.v1_buf, ks.v1_sc, ks.pos_to_lru_gpu,
+            rel, sinks, pos, start + len(q), self.cfg.rel_extent, proj=proj,
+            rht_signs=self.rht_signs, block_k=tuning_for(q.device).attn_block_k,
+        )
+
+    def attend(self, slot, pos, decode, q, k_raw, v_raw, rel_raw, q_in, rel_scale, rel_proj, sink_w,
+               *, w_k=None, w_v=None, dyn=None):
+        """Write convolved keys and values and dispatch attention for this visit's cache layout."""
+        from .attention import (
+            decode_attention,
+            decode_attention_lm,
+            merge_q8_prefill_slabs_cuda,
+            prefill_attention_kv,
+            prefill_attention_kv_lm,
+        )
+        from .conv import kv_conv_quant_k2v1_, kv_conv_write_, kv_conv_write_lm_
+
+        cfg, eps = self.cfg, self.cfg.rms_norm_eps
+        T, nkv = len(q), cfg.num_key_value_heads
+        full = not self.is_sliding[slot]
+        pk, pv = self.conv_state[slot][:2]
+        window = 0 if full else cfg.sliding_window_size
+        if self.slot_family[slot] == "k2v1":
+            k2slot = self.k2v1_slots[slot]
+            assert k2slot is not None
+            # A final one-token prefill remainder still needs the slab path
+            # when the decode buffers have been offloaded to host memory.
+            decode = decode and not k2slot.offloaded_prefill
+            packed = kv_conv_quant_k2v1_(
+                k_raw, v_raw, pk, pv,
+                cfg.qk_l2_clip_threshold, eps, nkv,
+                w_k=w_k, w_v=w_v, dyn=dyn,
+                rht_signs=self.rht_signs,
+            )
+            if decode:
+                rel, sinks = rel_state(
+                    rel_raw, rel_scale, q_in, sink_w, pos,
+                    cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full,
+                )
+                return self._decode_k2v1(slot, pos, q, packed, rel, rel_proj, sinks)
+            start_pos = int(self.seq_len)
+            k2slot.append_chunk(
+                start_pos, *packed, update_lru=not k2slot.offloaded_prefill,
+                commit=self.canonical_slot[slot] == slot,
+            )
+            rel_logits, sinks_v = rel_post(
+                rel_raw, rel_scale, rel_proj, q_in, sink_w, pos,
+                cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full,
+            )
+            slabs = self._q8_slabs(k2slot, q, packed[0], packed[1], rel_logits, pos, start_pos)
+            attn = merge_q8_prefill_slabs_cuda(slabs, sinks_v)
+        elif self.slot_family[slot] == "lm":
+            k_buf, k_sc = self.k_buf[slot], self.k_sc[slot]
+            v_buf, v_sc = self.v_buf[slot], self.v_sc[slot]
+            lm_kw = dict(
+                k_bits=self.slot_k_bits[slot],
+                v_bits=self.slot_v_bits[slot],
+                rht_signs=self.rht_signs,
+                ring=self.slot_ring[slot],
+                k_host=self.k_host[slot],
+                k_sc_host=self.k_sc_host[slot],
+                v_host=self.v_host[slot],
+                v_sc_host=self.v_sc_host[slot],
+                vram_cells=self.vram_cells[slot],
+            )
+            kv_conv_write_lm_(k_raw, v_raw, pk, pv, k_buf, k_sc, v_buf, v_sc, pos,
+                               cfg.qk_l2_clip_threshold, eps, nkv, w_k=w_k, w_v=w_v, dyn=dyn, **lm_kw)
+            if decode:
+                rel, sinks = rel_state(rel_raw, rel_scale, q_in, sink_w, pos,
+                                       cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                tn = tuning_for(q.device)
+                attn = decode_attention_lm(
+                    q[0], k_buf, k_sc, v_buf, v_sc, rel[0], sinks[0], pos, window, cfg.rel_extent,
+                    proj=rel_proj, nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **lm_kw,
+                )[None]
+            else:
+                rel_logits, sinks = rel_post(rel_raw, rel_scale, rel_proj, q_in, sink_w, pos,
+                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                L = int(pos[-1].item()) + 1  # prefill: host knows the length
+                attn = prefill_attention_kv_lm(
+                    q, k_buf, k_sc, v_buf, v_sc, rel_logits, sinks, pos, L, window, cfg.rel_extent, **lm_kw,
+                )
+        else:
+            kv = self.kv[slot]
+            kv_kw = dict(
+                ring=self.slot_ring[slot],
+                kv_mode=self.slot_mode[slot],
+                scales=self.scales[slot],
+                kv_host=self.kv_host[slot],
+                scales_host=self.scales_host[slot],
+                vram_cells=self.vram_cells[slot],
+            )
+            kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
+                           w_k=w_k, w_v=w_v, dyn=dyn, **kv_kw)
+            if decode:
+                rel, sinks = rel_state(rel_raw, rel_scale, q_in, sink_w, pos,
+                                       cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                tn = tuning_for(q.device)
+                attn = decode_attention(q[0], kv, rel[0], sinks[0], pos, window, cfg.rel_extent, proj=rel_proj,
+                                        nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **kv_kw)[None]
+            else:
+                rel_logits, sinks = rel_post(rel_raw, rel_scale, rel_proj, q_in, sink_w, pos,
+                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
+                L = int(pos[-1].item()) + 1  # prefill: host knows the length
+                attn = prefill_attention_kv(q, kv, rel_logits, sinks, pos, L, window, cfg.rel_extent, **kv_kw)
+        return attn
+
+    @contextmanager
+    def prefill_storage(self, prompt_tokens: int):
+        """Restore decode state and free the shared staging buffers even on failure."""
+        offloaded = self.begin_prefill_offload(prompt_tokens)
+        try:
+            yield
+        finally:
+            if offloaded:
+                self.end_prefill_offload()
+            elif self.prefill_slabs is not None:
+                self.prefill_slabs.release()
+
     def begin_prefill_offload(self, prompt_tokens: int) -> bool:
         """Temporarily offload K2V1 + LRU buffers to host RAM during prefill when VRAM headroom is tight."""
         if not self.uses_two_tier_kv or prompt_tokens < 2:
@@ -1052,21 +1241,9 @@ class PackedDecoderLayer:
         return q[0]
 
     def __call__(self, h, block_states, pos, cache: Inkling2Cache, slot: int, messages=None, decode: bool = False):
-        from .attention import (
-            decode_attention,
-            decode_attention_k2v1_twotier,
-            decode_attention_lm,
-            merge_q8_prefill_slabs_cuda,
-            prefill_attention_kv,
-            prefill_attention_kv_lm,
-            prefill_attention_q8_slab_online,
-        )
-        from .conv import kv_conv_quant_k2v1_, kv_conv_write_, kv_conv_write_lm_
         from .fused import block_attn_res_fused, message_gates_fused
 
         cfg, eps = self.cfg, self.cfg.rms_norm_eps
-        T = h.shape[0]
-        nkv = cfg.num_key_value_heads
         full = not self.is_sliding
         block_residual = h
 
@@ -1089,157 +1266,10 @@ class PackedDecoderLayer:
 
         q_raw, k_raw, v_raw, rel_raw, gate_raw = self._in_stage(q_in, k_in, v_in)
         q = q_post(q_raw, self.q_scale, pos, cfg.qk_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-        pk, pv = cache.conv_state[slot][0], cache.conv_state[slot][1]
-        window = cfg.sliding_window_size if self.is_sliding else 0
-        if cache.slot_family[slot] == "k2v1":
-            k2slot = cache.k2v1_slots[slot]
-            assert k2slot is not None
-            k2slot.finish_prefetch()
-            commit_kv = cache.canonical_slot[slot] == slot
-            q8_kv_c, q8_sc_c, k2_c, k2s_c, v1_c, v1s_c = kv_conv_quant_k2v1_(
-                k_raw, v_raw, pk, pv,
-                cfg.qk_l2_clip_threshold, eps, nkv,
-                w_k=self.k_conv if self.is_sliding else None,
-                w_v=self.v_conv if self.is_sliding else None,
-                dyn=None if self.is_sliding else (k_in, v_in, self.k_dyn, self.v_dyn),
-                rht_signs=cache.rht_signs,
-            )
-            start_pos = int(cache.seq_len)
-            L_cur = start_pos + T
-            k2slot.append_chunk(
-                start_pos, q8_kv_c, q8_sc_c, k2_c, k2s_c, v1_c, v1s_c,
-                update_lru=(decode or not k2slot.offloaded_prefill),
-                commit=commit_kv,
-            )
-            if decode:
-                rel_st_v, sinks_v = rel_state(
-                    rel_raw, self.rel_scale, q_in, self.sink_w, pos,
-                    cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full,
-                )
-                tn = tuning_for(q.device)
-                attn = decode_attention_k2v1_twotier(
-                    q,
-                    k2slot.lru_kv, k2slot.lru_sc, k2slot.lru_pos_gpu, k2slot.n_lru_used,
-                    k2slot.k2_buf, k2slot.k2_sc, k2slot.v1_buf, k2slot.v1_sc, k2slot.pos_to_lru_gpu,
-                    rel_st_v, sinks_v, pos, L_cur, cfg.rel_extent,
-                    proj=self.rel_proj,
-                    rht_signs=cache.rht_signs,
-                    block_k=tn.attn_block_k,
-                )
-            else:
-                rel_logits, sinks_v = rel_post(
-                    rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
-                    cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full,
-                )
-                slab_outs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-                if start_pos > 0:
-                    assert cache.prefill_slabs is not None
-                    assert k2slot.host_q8_kv is not None and k2slot.host_q8_sc is not None
-                    slab_sz = cache.prefill_slab
-                    slab_kv_pair, slab_sc_pair = cache.prefill_slabs.ensure(start_pos)
-                    copy_s = cache.prefill_slabs.copy_stream
-                    comp_s = torch.cuda.current_stream(q.device)
-                    ranges = [(s0, min(start_pos, s0 + slab_sz)) for s0 in range(0, start_pos, slab_sz)]
-                    ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
-                    done_ev = [torch.cuda.Event(), torch.cuda.Event()]
-
-                    def _enqueue_slab(buf_i: int, s0: int, s1: int, wait_done: bool) -> None:
-                        slen = s1 - s0
-                        with torch.cuda.device(q.device), torch.cuda.stream(copy_s):
-                            if wait_done:
-                                copy_s.wait_event(done_ev[buf_i])
-                            slab_kv_pair[buf_i][:slen].copy_(k2slot.host_q8_kv[s0:s1], non_blocking=True)
-                            slab_sc_pair[buf_i][:slen].copy_(k2slot.host_q8_sc[s0:s1], non_blocking=True)
-                            ready_ev[buf_i].record(copy_s)
-
-                    # Ensure prior D2H writes landed on host before reading prefix slabs
-                    copy_s.wait_stream(comp_s)
-                    _enqueue_slab(0, ranges[0][0], ranges[0][1], wait_done=False)
-                    for idx_r, (s0, s1) in enumerate(ranges):
-                        bi = idx_r & 1
-                        comp_s.wait_event(ready_ev[bi])
-                        if idx_r + 1 < len(ranges):
-                            nxt_i = (idx_r + 1) & 1
-                            _enqueue_slab(nxt_i, ranges[idx_r + 1][0], ranges[idx_r + 1][1], wait_done=(idx_r >= 1))
-                        slab_outs.append(
-                            prefill_attention_q8_slab_online(
-                                q, slab_kv_pair[bi], slab_sc_pair[bi], rel_logits, pos,
-                                s1 - s0, s0, cfg.rel_extent,
-                            )
-                        )
-                        done_ev[bi].record(comp_s)
-                # Current chunk is already in VRAM!
-                slab_outs.append(
-                    prefill_attention_q8_slab_online(
-                        q, q8_kv_c, q8_sc_c, rel_logits, pos, T, start_pos, cfg.rel_extent,
-                    )
-                )
-                attn = merge_q8_prefill_slabs_cuda(slab_outs, sinks_v)
-        elif cache.slot_family[slot] == "lm":
-            k_buf, k_sc = cache.k_buf[slot], cache.k_sc[slot]
-            v_buf, v_sc = cache.v_buf[slot], cache.v_sc[slot]
-            lm_kw = dict(
-                k_bits=cache.slot_k_bits[slot],
-                v_bits=cache.slot_v_bits[slot],
-                rht_signs=cache.rht_signs,
-                ring=cache.slot_ring[slot],
-                k_host=cache.k_host[slot],
-                k_sc_host=cache.k_sc_host[slot],
-                v_host=cache.v_host[slot],
-                v_sc_host=cache.v_sc_host[slot],
-                vram_cells=cache.vram_cells[slot],
-            )
-            if self.is_sliding:
-                kv_conv_write_lm_(k_raw, v_raw, pk, pv, k_buf, k_sc, v_buf, v_sc, pos,
-                                  cfg.qk_l2_clip_threshold, eps, nkv,
-                                  w_k=self.k_conv, w_v=self.v_conv, **lm_kw)
-            else:
-                kv_conv_write_lm_(k_raw, v_raw, pk, pv, k_buf, k_sc, v_buf, v_sc, pos,
-                                  cfg.qk_l2_clip_threshold, eps, nkv,
-                                  dyn=(k_in, v_in, self.k_dyn, self.v_dyn), **lm_kw)
-            if decode:
-                rel, sinks = rel_state(rel_raw, self.rel_scale, q_in, self.sink_w, pos,
-                                       cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-                tn = tuning_for(q.device)
-                attn = decode_attention_lm(
-                    q[0], k_buf, k_sc, v_buf, v_sc, rel[0], sinks[0], pos, window, cfg.rel_extent,
-                    proj=self.rel_proj, nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **lm_kw,
-                )[None]
-            else:
-                rel_logits, sinks = rel_post(rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
-                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-                L = int(pos[-1].item()) + 1  # prefill: host knows the length
-                attn = prefill_attention_kv_lm(
-                    q, k_buf, k_sc, v_buf, v_sc, rel_logits, sinks, pos, L, window, cfg.rel_extent, **lm_kw,
-                )
-        else:
-            kv = cache.kv[slot]
-            kv_kw = dict(
-                ring=cache.slot_ring[slot],
-                kv_mode=cache.slot_mode[slot],
-                scales=cache.scales[slot],
-                kv_host=cache.kv_host[slot],
-                scales_host=cache.scales_host[slot],
-                vram_cells=cache.vram_cells[slot],
-            )
-            if self.is_sliding:
-                kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
-                               w_k=self.k_conv, w_v=self.v_conv, **kv_kw)
-            else:
-                kv_conv_write_(k_raw, v_raw, pk, pv, kv, pos, cfg.qk_l2_clip_threshold, eps, nkv,
-                               dyn=(k_in, v_in, self.k_dyn, self.v_dyn), **kv_kw)
-
-            if decode:
-                rel, sinks = rel_state(rel_raw, self.rel_scale, q_in, self.sink_w, pos,
-                                       cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-                tn = tuning_for(q.device)
-                attn = decode_attention(q[0], kv, rel[0], sinks[0], pos, window, cfg.rel_extent, proj=self.rel_proj,
-                                        nsplit=tn.attn_nsplit, block_k=tn.attn_block_k, **kv_kw)[None]
-            else:
-                rel_logits, sinks = rel_post(rel_raw, self.rel_scale, self.rel_proj, q_in, self.sink_w, pos,
-                                             cfg.rel_l2_clip_threshold, cfg.log_scaling_alpha, cfg.log_scaling_n_floor, full)
-                L = int(pos[-1].item()) + 1  # prefill: host knows the length
-                attn = prefill_attention_kv(q, kv, rel_logits, sinks, pos, L, window, cfg.rel_extent, **kv_kw)
+        conv = (dict(w_k=self.k_conv, w_v=self.v_conv) if self.is_sliding
+                else dict(dyn=(k_in, v_in, self.k_dyn, self.v_dyn)))
+        attn = cache.attend(slot, pos, decode, q, k_raw, v_raw, rel_raw, q_in,
+                            self.rel_scale, self.rel_proj, self.sink_w, **conv)
         attn = gate_mul(attn, gate_raw)
         attn_out = cache.conv(slot, 2, self.o_lin(attn), self.post_attn_conv)
 
@@ -1401,7 +1431,6 @@ class Inkling2LoopPacked:
         """Final hidden states `[T, H]` for token ids `[T]` at positions `pos` `[T]` (int32, on device)."""
         if cache.adapter_id != self._adapter_id:
             raise ValueError("Adapters changed. Create a new Inkling cache and decode graph.")
-        from .attention import k2_lookahead_prob_score
         from .fused import block_attn_res_fused
 
         cfg = self.cfg
@@ -1411,22 +1440,8 @@ class Inkling2LoopPacked:
         visit = 0
         k2v1_lookahead = cache.uses_two_tier_kv and decode
 
-        def _maybe_k2v1_prefetch(target_phys: int, target_slot: int, h_in: torch.Tensor, b_list: list[torch.Tensor], target_msgs=None) -> None:
-            if not k2v1_lookahead:
-                return
-            k2slot = cache.k2v1_slots[target_slot]
-            if k2slot is None or k2slot.offloaded_prefill or k2slot.kv_len <= k2slot.lru_slots or k2slot.k2_buf is None:
-                return
-            assert cache.prefill_slabs is not None
-            q_ap = self.layers[target_phys].approx_q(h_in, b_list, pos, messages=target_msgs)
-            probs = k2_lookahead_prob_score(q_ap, k2slot.k2_buf, k2slot.k2_sc, k2slot.kv_len, rht_signs=cache.rht_signs)
-            k_sel = min(k2slot.prefetch_topk, k2slot.kv_len)
-            top_idx = torch.topk(probs, k_sel, sorted=False).indices if k_sel < k2slot.kv_len else torch.arange(k2slot.kv_len, device=probs.device)
-            k2slot.start_prefetch(
-                top_idx.detach().cpu().numpy().astype(np.int32),
-                cur_len=k2slot.kv_len,
-                copy_stream=cache.prefill_slabs.copy_stream,
-            )
+        def _maybe_k2v1_prefetch(target_phys, target_slot, h_in, b_list, target_msgs=None):
+            cache.maybe_k2v1_prefetch(self.layers[target_phys], target_slot, h_in, b_list, pos, target_msgs)
 
         def run(L, h, blocks, slot, messages=None):
             nonlocal visit
@@ -1501,8 +1516,7 @@ class Inkling2LoopPacked:
         """Runs the prompt through the model and the cache. Returns logits of the last token (or all tokens)."""
         ids = torch.as_tensor(ids, device=self.device, dtype=torch.long).reshape(-1)
         outs = []
-        offloaded = cache.begin_prefill_offload(int(ids.numel()))
-        try:
+        with cache.prefill_storage(int(ids.numel())):
             for s in range(0, ids.numel(), chunk):
                 part = ids[s : s + chunk]
                 start = cache.seq_len
@@ -1511,11 +1525,6 @@ class Inkling2LoopPacked:
                 cache.seq_len += part.numel()
                 cache.pos.fill_(cache.seq_len)
                 outs.append(self.logits(h) if all_logits else (self.logits(h[-1:]) if s + chunk >= ids.numel() else None))
-        finally:
-            if offloaded:
-                cache.end_prefill_offload()
-            elif cache.uses_two_tier_kv and cache.prefill_slabs is not None:
-                cache.prefill_slabs.release()
         return torch.cat([o for o in outs if o is not None], 0)
 
     @torch.no_grad()

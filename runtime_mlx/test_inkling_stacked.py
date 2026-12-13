@@ -362,7 +362,7 @@ def test_moe(experts, rng, kind, value, fraction):
     mlp = StackedConditionalMoE(0, cfg, store, {k: mx.array(v) for k, v in st.items()}, luts, kind, value)
     np.testing.assert_allclose(np.asarray(mlp(mx.array(x))), expected, atol=_rotation_atol(5e-2), rtol=0)
     assert store.base_pinned_hits == store.hot[0, ids].sum()
-    assert store.res_disk_reads == len(np.unique(ids[mask]))
+    assert store.res_disk_reads == (0 if store.resident else len(np.unique(ids[mask])))
     assert store.base_disk_reads == len(np.unique(ids[~store.hot[0, ids]]))
     assert store.mean_expanded == mask.sum() / len(x)
     before = store.bytes_read
@@ -683,7 +683,7 @@ def tiny(tmp_path_factory):
     return root
 
 
-@pytest.mark.parametrize("kv_mode", ["fp16", "k2v1_disk"])
+@pytest.mark.parametrize("kv_mode", ["fp16", "k2v1", "k2v1_disk"])
 def test_end_to_end(tiny, kv_mode):
     from .inkling.stacked.model import Inkling2StackedMLX
 
@@ -700,8 +700,8 @@ def test_end_to_end(tiny, kv_mode):
         assert report["kv_ram_mb"] > 0 and report["vision_mb"] == 0
         assert report["rss_mb"] > 0 and report["mlx_active_mb"] > 0
         assert 0 < report["lru_cache_peak_mb"] <= 0.15
-        assert report["kv_disk_mb"] == (0 if kv_mode == "fp16" else 8 * 3 * 2176 / 1e6)
-        assert sum(d is not None for d in cache.kv_disk_lru) == (0 if kv_mode == "fp16" else 3)
+        assert report["kv_disk_mb"] == (0 if kv_mode != "k2v1_disk" else 8 * 3 * 2176 / 1e6)
+        assert sum(d is not None for d in cache.kv_disk_lru) == (0 if kv_mode != "k2v1_disk" else 3)
         cache.close()
         assert all(s is None or s._file is None for s in cache.kv_disk_lru)
         fresh = model.make_cache()
@@ -904,7 +904,7 @@ def test_long_prefill_and_empty_cache(tiny):
         assert np.isfinite(np.asarray(y)).all()
         assert model.lm_head.tokens == 1 and model.embed.lookups == 33
         assert model.store.pinned_bytes == 0 and model.store.cache_peak_bytes == 0
-        assert model.store.base_disk_reads == 33 * 6 * 2
+        assert 0 < model.store.base_disk_reads <= model.cfg.n_routed_experts * model.cfg.total_visits
         assert model.store.res_disk_reads == 0 and model.lm_head.cache_cur_bytes == 0
         cache.close()
 
@@ -1071,7 +1071,7 @@ def test_evolved_bundle(mode):
         with closing(model.make_cache()) as cache:
             # The first chunk has no older history. The second must actually
             # stream slabs, then the one-token step reads the disk cache's LRU.
-            logits = model.prefill(prompt * 2, cache)
+            logits = model.prefill(prompt * 2, cache, prefill_chunk=16)
             y = model.decode_step(mx.argmax(logits).item(), cache)
             assert np.isfinite(np.asarray(y)).all()
             assert cache.seq_len == 2 * len(prompt) + 1
@@ -1306,7 +1306,7 @@ def test_evolved_prefetch_logits():
 
 @pytest.mark.parametrize("name,fraction,cache", [
     ("0.6gb", 0, 0), ("1.6gb", 0, 1_000_000_000), ("2.1gb", 0, 1_500_000_000),
-    ("3.4gb", 0.5, 2_000_000_000), ("all", 1, 0), ("d24", 0.25, 1_000_000_000),
+    ("3.4gb", 0.5, 2_000_000_000), ("all", 1, 10_000_000_000), ("d24", 0.25, 1_000_000_000),
 ])
 def test_presets(name, fraction, cache):
     from .inkling.stacked import resolve_stacked_preset
@@ -1332,7 +1332,7 @@ def test_manifest_presets_and_overrides():
     manifest = {"presets": {"D23": entry, "D24": entry, "1.6GB": {"head_topk": 300}}}
     assert available_stacked_presets(manifest) == [*STACKED_PRESET_NAMES, "d23"]
     assert resolve_stacked_preset({})["gate_value"] == 0.8835581541061401
-    assert resolve_stacked_preset({}, memory_preset="all", hot_fraction=0.5)["cpu_cache_bytes"] == 0
+    assert resolve_stacked_preset({}, memory_preset="all", hot_fraction=0.5)["cpu_cache_bytes"] == 9_200_000_000
     assert resolve_stacked_preset({"thresholds": {"4": 0.88}})["gate_value"] == 0.88
     assert resolve_stacked_preset(manifest)["head_topk"] == 300
     assert resolve_stacked_preset(manifest, memory_preset="D24")["head_topk"] == 2048
@@ -1340,7 +1340,7 @@ def test_manifest_presets_and_overrides():
     entry.update(head_topk=123, cpu_cache_bytes=789)
     assert resolve_stacked_preset(manifest, memory_preset="D24")["head_topk"] == 123
     assert resolve_stacked_preset(manifest, memory_preset="d23")["cpu_cache_bytes"] == 789
-    assert resolve_stacked_preset(manifest, memory_preset="D23", hot_fraction=1)["cpu_cache_bytes"] == 0
+    assert resolve_stacked_preset(manifest, memory_preset="D23", hot_fraction=1)["cpu_cache_bytes"] == 789
     actual = resolve_stacked_preset(
         manifest, memory_preset="D23", cache_mb=1.1234567, hot_fraction=1, cpu_cache_mb=0.000004,
         cpu_cold_compute=True, head_topk=11, prefetch=False,
@@ -1494,10 +1494,11 @@ def test_mlx_commands(tiny, capsys, monkeypatch):
     from runtime_mlx import cli
 
     args = [str(tiny), "--memory-preset", "0.6gb", "--head-topk", "10", "--no-prefetch",
-            "--top-k", "4", "--seed", "23", "--max-tokens", "3", "--device", "mlx"]
+            "--top-k", "4", "--seed", "23", "--max-tokens", "3", "--device", "mlx",
+            "--global-kv", "k2v1", "--prefill-chunk", "1"]
     assert cli.main(["generate", *args, "--prompt", "1 2", "--stats"]) == 0
     err = capsys.readouterr().err
-    assert all(key in err for key in ("preset=0.6gb", "peak=", "ssd=", "hit="))
+    assert all(key in err for key in ("preset=0.6gb", "peak=", "ssd=", "hit=", "kv=k2v1"))
     replies = iter(["1", "/exit"])
     monkeypatch.setattr("builtins.input", lambda _: next(replies))
     assert cli.main(["chat", *args, "--stats"]) == 0
@@ -1505,6 +1506,7 @@ def test_mlx_commands(tiny, capsys, monkeypatch):
     assert cli.main(["benchmark", *args, "--tokens", "1", "2", "--temperature", "0.8"]) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["memory_preset"] == "0.6gb" and receipt["decode_tokens"] == 2
+    assert receipt["global_kv_mode"] == "k2v1"
     assert len(receipt["generated_tokens"]) == 3 and receipt["ssd_mb_per_tok"] > 0
 
 
@@ -1514,9 +1516,11 @@ def test_mlx_server(tiny):
     from runtime_mlx.server import Engine
 
     args = build_parser().parse_args(["serve", str(tiny), "--memory-preset", "D24", "--cache-mb", "0",
-                                      "--seed", "42", "--max-tokens", "3", "--prompt-cache", "2"])
+                                      "--seed", "42", "--max-tokens", "3", "--prompt-cache", "2",
+                                      "--global-kv", "k2v1_disk", "--prefill-chunk", "1"])
     with closing(Engine(args)) as engine:
         assert engine.m.active_memory_preset == "d24"
+        assert engine.m.cfg.global_kv_mode == "k2v1_disk"
         assert engine.prompt_cache is None and engine.scheduler is None and engine.max_concurrent == 1
         job = engine.prepare({"messages": [{"role": "user", "content": "1 2"}], "top_k": 9999,
                               "temperature": 0.8, "top_p": 0.9})
@@ -1526,3 +1530,356 @@ def test_mlx_server(tiny):
         assert usage["prompt_tokens"] == 2 and usage["completion_tokens"] > 0
         assert finish in ("length", "stop")
     assert engine.rt.model.embed.mapping.closed
+
+
+@pytest.mark.parametrize("hot,budget", [(0, 0), (0.25, 16_000_000), (1, 16_000_000)])
+def test_grouped_prefill(tiny, hot, budget):
+    from contextlib import closing
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    with Inkling2StackedMLX(tiny, hot_fraction=hot, cache_bytes=budget) as model:
+        store = model.store
+        assert store.resident == (hot == 1)
+        prompt = list(range(128))
+        expected = {}
+        with closing(model.make_cache()) as cache:
+            for n, token in enumerate(prompt, 1):
+                logits = model.decode_step(token, cache)
+                if n in (1, 7, 32, 128):
+                    expected[n] = np.asarray(logits).copy()
+        bound = model.cfg.total_visits * model.cfg.n_routed_experts
+        for n, reference in expected.items():
+            before = store.base_disk_reads, store.res_disk_reads
+            with closing(model.make_cache()) as cache:
+                actual = np.asarray(model.prefill(prompt[:n], cache))
+            assert np.max(np.abs(actual - reference)) < 1e-3
+            assert actual.argmax() == reference.argmax()
+            assert store.base_disk_reads - before[0] <= bound
+            assert store.res_disk_reads - before[1] <= bound
+            if hot == 0:
+                assert store.base_disk_reads > before[0] and store.res_disk_reads > before[1]
+
+
+def test_stacked_prefill_modes(tiny):
+    from contextlib import closing
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    def run(mode, chunk, *, quantize=False):
+        with Inkling2StackedMLX(tiny, kv_mode=mode, cache_bytes=0, hot_fraction=0) as m, closing(m.make_cache()) as cache:
+            if quantize:
+                # Isolate cache/attention error from the lossy Q8 codec.
+                # Reference FP16 attention reads the same rounded values.
+                from .inkling.k2v1_kernels import kv_q8_dequantize, kv_q8_quantize
+
+                append = cache._append_fp16
+
+                def rounded(slot, kv, sliding):
+                    if not sliding:
+                        values = kv.reshape(-1, 128)
+                        kv = kv_q8_dequantize(*kv_q8_quantize(values)).reshape(kv.shape)
+                    return append(slot, kv, sliding)
+
+                cache._append_fp16 = rounded
+            output = [np.asarray(m.prefill(list(range(131)), cache, prefill_chunk=chunk))]
+            for token in [3, 5, 7]:
+                output.append(np.asarray(m.decode_step(token, cache)))
+            assert cache.seq_len == 134
+            if mode == "k2v1_disk":
+                assert cache.slab_bytes_read > 0 and cache.kv_disk_bytes() == 134 * 3 * 2176
+            if mode == "k2v1":
+                assert cache.kv_disk_bytes() == 0 and any(k is not None for k in cache.kv_q8_i8)
+            return np.stack(output)
+
+    reference = run("fp16", 64)
+    ram = run("k2v1", 64)
+    disk = run("k2v1_disk", 64)
+    np.testing.assert_array_equal(ram, disk)
+    np.testing.assert_allclose(run("fp16", 64, quantize=True), disk, atol=1e-3, rtol=0)
+    similarity = (reference * disk).sum(-1) / (np.linalg.norm(reference, axis=1) * np.linalg.norm(disk, axis=1))
+    assert np.all(similarity > 0.95)
+    np.testing.assert_array_equal(reference[1:].argmax(-1), disk[1:].argmax(-1))
+
+
+@pytest.mark.parametrize("chunk", [None, -1, 0, 16, 64, 512])
+def test_runtime_prefill_chunks(tiny, chunk, monkeypatch):
+    from runtime_mlx import Runtime
+
+    rt = Runtime.load(tiny, global_kv="auto")
+    with rt.model as model:
+        calls = []
+        original = model._forward_core
+
+        def trace(ids, *args, **kwargs):
+            calls.append(len(ids))
+            return original(ids, *args, **kwargs)
+
+        monkeypatch.setattr(model, "_forward_core", trace)
+        stats = {}
+        list(rt._token_batches(list(range(67)), max_tokens=1, temp=0, top_p=1, eos_ids=set(),
+                               stats_out=stats, prefill_chunk=chunk))
+        width = chunk if chunk and chunk > 0 else 512
+        assert calls == [min(67 - i, width) for i in range(0, 67, width)]
+        assert stats["global_kv_mode"] == "fp16"
+
+
+@pytest.mark.parametrize("mode", ["k2v1", "k2v1_disk"])
+def test_long_global_attention(mode, tmp_path, monkeypatch):
+    """At 128K, uniform attention has a closed-form reference for both cache tiers."""
+    from contextlib import closing
+    from .inkling.fast_kernels import kv_rht128_lm_dequantize
+    from .inkling.stacked.model import StackedCache
+
+    monkeypatch.setenv("LAMQ_KV_DISK_DIR", str(tmp_path))
+    monkeypatch.setenv("LAMQ_KV_PREFILL_SLAB", "8192")
+    monkeypatch.setenv("LAMQ_KV_LRU_SLOTS", "4096")
+    with closing(StackedCache(Inkling2Config(global_kv_mode=mode))) as cache:
+        slot = 5
+        # Seed the prefix in slabs. Only the final queries need attention.
+        prefix = mx.stack((mx.zeros((8, 8192, 128)), mx.full((8, 8192, 128), 0.25))).astype(mx.float16)
+        for _ in range(16):
+            cache.update_kv_f16(slot, prefix, False)
+            cache.seq_len += 8192
+            mx.eval(cache.kv_k_u8[slot], cache.kv_v_u8[slot], cache.kv_k_sc[slot], cache.kv_v_sc[slot])
+            if mode == "k2v1":
+                mx.eval(cache.kv_q8_i8[slot], cache.kv_q8_sc[slot])
+
+        def attend(t):
+            result = cache.attend(
+                slot, False, mx.zeros((t, 24, 128)), mx.zeros((t, 8, 128)), mx.full((t, 8, 128), 0.25),
+                mx.zeros((t, 24, 16)), mx.zeros((16, 1024)), mx.zeros((1, t, 2304)), mx.zeros((24, 2304)),
+            )
+            cache.seq_len += t
+            return np.asarray(result)
+
+        for t in (512, 1024, 2048):
+            y = attend(t)
+            lengths = np.arange(cache.seq_len - t + 1, cache.seq_len + 1)
+            # One extra zero-valued sink participates in the denominator.
+            assert np.max(np.abs(y[0] - (0.25 * lengths / (lengths + 1))[:, None])) < 1e-4
+        y = attend(1)
+        n = cache.seq_len
+        # The in-memory kernel refines 512 peaks plus sinks and recent tokens.
+        exact = cache.lru_slots if mode == "k2v1_disk" else 512 + 4 + cache.recent_exact
+        compressed = kv_rht128_lm_dequantize(cache.kv_v_u8[slot][:, :1], cache.kv_v_sc[slot][:, :1], 1)
+        v = np.asarray(compressed, dtype=np.float32)[:, 0].repeat(3, axis=0).reshape(-1)
+        expected = (v * (n - exact) + 0.25 * exact) / (n + 1)
+        np.testing.assert_allclose(y[0, 0], expected, atol=1e-3, rtol=0)
+
+
+@pytest.mark.skipif(not os.getenv("LAMQ_STACKED_BUNDLE"), reason="set LAMQ_STACKED_BUNDLE for release weights")
+def test_real_prefill_chunks():
+    from contextlib import closing
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    root = Path(os.environ["LAMQ_STACKED_BUNDLE"])
+    tokens = []
+    for mode, chunk in (("fp16", 16), ("fp16", 512), ("k2v1_disk", 512)):
+        with Inkling2StackedMLX(root, kv_mode=mode, hot_fraction=0, cache_bytes=0) as m, closing(m.make_cache()) as cache:
+            prompt = m.manifest["parity_check"]["prompt_ids"] * 32
+            logits = np.asarray(m.prefill(prompt, cache, prefill_chunk=chunk))
+            first = int(logits.argmax())
+            after = np.asarray(m.decode_step(first, cache))
+            assert np.isfinite(logits).all() and np.isfinite(after).all()
+            tokens.append((first, int(after.argmax())))
+    assert tokens[0] == tokens[1] == tokens[2]
+
+
+@pytest.mark.parametrize("hot,budget", [(0, 0), (0.25, 16_000_000), (1, 16_000_000)])
+def test_expert_order_preserves_logits(tiny, hot, budget):
+    """Hold attention and routing fixed to isolate the expert scheduling change."""
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    with Inkling2StackedMLX(tiny, hot_fraction=hot, cache_bytes=budget) as m:
+        moe = m.layers[0].moe
+        x = m.embed(list(range(128)))[0]
+        ids, weights, mask = moe.route(x)
+        xb, xr = (rht_apply_in(x, moe.signs[k, "gu"]) for k in (0, 1))
+        mx.eval(ids, weights, mask, xb, xr)
+
+        def project(sl):
+            if not m.store.resident and len(ids[sl]) > 1:
+                return moe._grouped(ids[sl], mask[sl], xb[sl], xr[sl], fast=False)
+            packed = m.store.descriptors(0, np.asarray(ids[sl]), np.asarray(mask[sl]))
+            y = moe._project(xb[sl], xr[sl], packed, False)
+            mx.eval(y)
+            return y
+
+        def logits(dn, n):
+            hidden = mx.sum(dn.reshape(n, moe.k, -1) * weights[:n, :, None], axis=1)
+            return np.asarray(m.lm_head(hidden[None]))
+
+        single = mx.concatenate([project(slice(t, t + 1)) for t in range(len(x))])
+        for n in (1, 7, 32, 128):
+            expected = logits(single[: n * moe.k], n)
+            actual = logits(project(slice(n)), n)
+            assert np.max(np.abs(actual - expected)) < 1e-4
+            np.testing.assert_array_equal(actual.argmax(-1), expected.argmax(-1))
+
+
+@pytest.mark.parametrize("mode,length,width", [
+    ("fp16", 2049, 512), ("k2v1_disk", 32767, 1024), ("k2v1", 32768, 2048),
+])
+def test_automatic_stacked_chunks(tiny, mode, length, width, monkeypatch):
+    from contextlib import closing
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    with Inkling2StackedMLX(tiny, kv_mode=mode) as model, closing(model.make_cache()) as cache:
+        calls = []
+
+        def trace(ids, cache, *, skip_logits, tap_visits):
+            calls.append((len(ids), skip_logits))
+            return mx.zeros((1, 1, 1)), cache
+
+        monkeypatch.setattr(model, "_forward_core", trace)
+        for flag in (None, -1, 0, 1536):
+            calls.clear()
+            model.prefill([1] * length, cache, prefill_chunk=flag)
+            chunk = width if flag in (None, -1) else (flag or 2048)
+            assert calls == [(min(chunk, length - s), s + chunk < length) for s in range(0, length, chunk)]
+        with pytest.raises(ValueError, match="prefill-chunk"):
+            model.prefill([1], cache, prefill_chunk=-2)
+
+
+@pytest.mark.skipif(not os.getenv("LAMQ_STACKED_BUNDLE"), reason="set LAMQ_STACKED_BUNDLE for release weights")
+def test_real_grouped_moe():
+    """Exercise the release kernels with just one physical layer fully resident."""
+    from contextlib import closing
+    from dataclasses import replace
+    from .inkling.fast_kernels import rht_in_2304_fast
+    from .inkling.stacked.model import Inkling2StackedMLX
+
+    root = Path(os.environ["LAMQ_STACKED_BUNDLE"])
+    with Inkling2StackedMLX(root, hot_fraction=0, cache_bytes=0, prefetch=False) as model:
+        layer = model.layers[0]
+        moe = layer.moe
+        n = 128
+        key, residual_key = mx.random.split(mx.random.key(932))
+        h = mx.random.normal((n, model.cfg.hidden_size), key=key).astype(mx.float16)
+        xb = rht_in_2304_fast(h, moe.gu_signs_in, T=n)
+        residual = mx.random.normal(h.shape, key=residual_key)
+
+        def run(chunk):
+            pieces = []
+            with closing(model.make_cache()) as cache:
+                for start in range(0, n, chunk):
+                    sl = slice(start, start + chunk)
+                    y = moe.forward_fast_fused_prerot(
+                        h[sl], xb[sl], residual[sl], layer.post_mlp_conv_w, cache, 0, chunk,
+                    )
+                    mx.eval(y)
+                    moe.store.finish_token()
+                    pieces.append(y)
+            return np.asarray(mx.concatenate(pieces))
+
+        grouped = run(n)
+        assert 0 < model.store.base_disk_reads <= model.cfg.n_routed_experts
+        assert 0 < model.store.res_disk_reads <= model.cfg.n_routed_experts
+        cfg = replace(model.cfg, num_hidden_layers=1)
+        info = model.manifest["experts"].copy()
+        info["expert_energy"] = info["expert_energy"][:1]
+        info["layers"] = [row for row in info["layers"] if row["layer_idx"] == 0]
+        with closing(StackedConditionalStore(root, info, cfg, 1, 1_000_000_000)) as resident:
+            assert resident.resident
+            moe.store = resident
+            moe.set_gate(model.gate_kind, model.gate_value)
+            np.testing.assert_array_equal(grouped, run(n))
+            single = run(1)
+            np.testing.assert_allclose(run(8), single, atol=1e-4, rtol=0)
+            # Matrix products change reduction order before the intermediate
+            # FP16 rotation. Bound both worst-case and relative layer error.
+            assert np.max(np.abs(grouped - single)) < 1e-2
+            assert np.linalg.norm(grouped - single) < 1e-4 * np.linalg.norm(single)
+
+
+@pytest.mark.parametrize("override", [None, 0])
+def test_all_residency(tiny, override):
+    from runtime_mlx import Runtime
+
+    rt = Runtime.load(tiny, memory_preset="all", cache_mb=override)
+    with rt.model as m:
+        assert m.store.resident == (override is None)
+        if override is None:
+            assert m.store.cache_limit == m.store.hot.size * m.store.sizes[1]
+        else:
+            assert m.store.cache_limit == 0
+        assert np.isfinite(np.asarray(m.prefill([1, 2, 3], m.make_cache()))).all()
+
+
+@pytest.mark.parametrize("n", [128, 1152, 2304])
+def test_decode_expert_fp16(n, rng, luts):
+    from .inkling.stacked.rtr0p5_metal import decode_rtr0p5_f16, decode_rtr2_f16
+
+    m = 34
+    for residual, decoder in enumerate((decode_rtr0p5_f16, decode_rtr2_f16)):
+        codes = _codes(rng, m, n // (16 if residual else 64))
+        scales = _scales(rng, m, n)
+        lut = luts["rtr2" if residual else "rtr0p5"]
+        data = bytes(32) + codes.tobytes() + scales.tobytes()
+        buf = mx.array(np.frombuffer(data, "<u4"))
+        actual = decoder(buf, 4, 16, 16 + codes.nbytes, lut, m, n)
+        states = _states(codes, n, 2) if residual else unpack_rtr0p5(codes, n)
+        expected = np.asarray(lut)[states].reshape(m, n).astype("f") * scales[:, None]
+        assert actual.dtype == mx.float16
+        np.testing.assert_allclose(np.asarray(actual), expected, atol=1e-3, rtol=0)
+
+
+@pytest.mark.parametrize("tile", [64, 128])
+def test_stacked_moe_matmul(experts, rng, tile):
+    from contextlib import closing
+    from .inkling.fast_kernels import _has_mpp, build_rtr_multitable
+    from .inkling.stacked.rtr0p5_metal import decode_expert_f16, stacked_moe_matmul, stacked_moe_matvec
+
+    if not _has_mpp():
+        pytest.skip("requires Metal tensor operations")
+    root, cfg, _, info, luts, _ = experts
+    m, n = 2 * cfg.intermediate_size, cfg.hidden_size
+    tables = luts["rtr0p5"], build_rtr_multitable(luts["rtr2"], 2, 2)
+    with closing(StackedConditionalStore(root, info, cfg, 0.25, 0)) as store:
+        pin, arena, desc = store._stream_descriptors(0, [0, 8, 9], [True, True, False], 0)
+        offsets = store.offsets["gu"]
+        # Pinned, streamed, and base-only experts. Each uses a different prefix.
+        sizes = [tile, tile - 3, 7]
+        expansions = [3, tile - 3, 0]
+        starts = np.cumsum(sizes) - sizes
+        units = mx.array(np.stack((np.arange(3), starts, sizes, expansions), axis=1).astype("u4"))
+        x, r = (mx.array(rng.standard_normal((sum(sizes), n)).astype("e")) for _ in range(2))
+        rows = np.repeat(np.arange(3), sizes)
+        per_pair = desc[mx.array(rows.astype("i"))]
+        per_pair[:, 2] = mx.array(np.arange(len(rows)) - starts[rows] < np.asarray(expansions)[rows])
+        ref = stacked_moe_matvec(x, r, pin, arena, per_pair, *tables, m, offsets)
+        direct = stacked_moe_matmul(x, r, pin, arena, desc, *tables, units, tile, m, offsets)
+        np.testing.assert_allclose(np.asarray(direct), np.asarray(ref), atol=1e-3, rtol=0)
+
+        decoded = [decode_expert_f16(pin, arena, desc[:1], table, m, n, offsets, i, scaled=False)[0]
+                   for i, table in enumerate(tables)]
+        wide = stacked_moe_matmul(x[:tile], r[:tile], pin, arena, desc[:1], *decoded, units[:1], tile,
+                                  m, offsets, decoded=True)
+        np.testing.assert_array_equal(np.asarray(wide), np.asarray(direct[:tile]))
+
+
+def test_stacked_exact_q8_tiers(tmp_path, monkeypatch, rng):
+    """The backing store cannot affect attention before the first eviction."""
+    from contextlib import closing
+    from .inkling.stacked.model import StackedCache
+
+    monkeypatch.setenv("LAMQ_KV_DISK_DIR", str(tmp_path))
+    monkeypatch.setenv("LAMQ_KV_PREFILL_SLAB", "1024")
+    monkeypatch.setenv("LAMQ_KV_LRU_SLOTS", "4096")
+    prefix = mx.array(rng.standard_normal((2, 8, 1100, 128)).astype("e"))
+    inputs = []
+    for t in (33, 1):
+        shapes = ((t, 24, 128), (t, 8, 128), (t, 8, 128), (t, 24, 16), (16, 1024), (1, t, 2304), (24, 2304))
+        inputs.append([mx.array(rng.standard_normal(shape).astype("f") * 0.1) for shape in shapes])
+
+    def run(mode):
+        with closing(StackedCache(Inkling2Config(global_kv_mode=mode))) as cache:
+            cache.update_kv_f16(5, prefix, False)
+            cache.seq_len = prefix.shape[2]
+            ys = []
+            for args in inputs:
+                ys.append(np.asarray(cache.attend(5, False, *args)))
+                cache.seq_len += len(args[0])
+            return ys
+
+    for memory, disk in zip(run("k2v1"), run("k2v1_disk"), strict=True):
+        np.testing.assert_array_equal(memory, disk)

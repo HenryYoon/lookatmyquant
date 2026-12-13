@@ -222,6 +222,7 @@ class Visit:
     desc: torch.Tensor
     # slot, base, optional residual. Views remain valid through this visit.
     cold: list
+    records: np.ndarray | None = None  # Prefill launch offsets without another device fence.
 
 
 class TieredExpertStore:
@@ -471,10 +472,10 @@ class TieredExpertStore:
             self.pcie_bytes_h2d += size
         return end
 
-    def _keys(self, layer, ids, expand):
+    def _keys(self, layer, ids, expand, *, batch=False):
         if (
             len(ids) != len(expand)
-            or len(ids) > self.k
+            or len(ids) > (self.hot.shape[1] if batch else self.k)
             or not 0 <= layer < len(self.hot)
         ):
             raise ValueError("invalid expert batch")
@@ -559,17 +560,40 @@ class TieredExpertStore:
             self.l2.discard(set(reads) - ready)
         return ready, ready.intersection(reads)
 
-    def prepare(self, layer, ids, expand):
-        """Called after the current router fence. Returns one token's protected records."""
-        if self._closed or self.resident:
+    @property
+    def batch_units(self):
+        # Both demand arenas must fit the same misses. Predictions own their
+        # own slack. Full-RAM records don't need a host staging reservation.
+        units = min(self.l1.units, self.l2.units) if self.l2 else self.l1.units
+        return units + 5 * self.k
+
+    def _batch_visit(self, layer, desc):
+        target = torch.from_numpy(desc).to(self.device, non_blocking=True)
+        if self.cuda:
+            self.pcie_bytes_h2d += target.nbytes
+        return Visit(self.pinned[layer], self.arena, target, [], desc)
+
+    def prepare(self, layer, ids, expand, *, batch=False):
+        """Reserve either one decode row or a batch of unique prefill experts."""
+        if self._closed or (self.resident and not batch):
             raise RuntimeError("streaming store unavailable")
-        slots = self._keys(layer, ids, expand)
+        if self.resident:
+            desc = np.zeros((len(ids), 4), dtype=np.int32)
+            eids = np.asarray(ids)
+            desc[:, 1] = eids * (self.pin_stride // 4)
+            desc[:, 2] = expand
+            desc[:, 3] = (layer * self.hot.shape[1] + eids) * (self.sizes[1] // 4)
+            self.expanded += sum(expand)
+            self.l1_hits += len(ids)  # telemetry adds the resident residual hits
+            return self._batch_visit(layer, desc)
+        slots = self._keys(layer, ids, expand, batch=batch)
         keys = self._dynamic(slots)
         ready, host_ready = self.finish_prefetch(keys)
         hot_hits = sum(self.hot[b[1:]] for b, _ in slots)
         self.l1_hits += int(hot_hits) + sum(k in self.l1.lru for k in keys)
         self.expanded += sum(map(bool, expand))
-        self.token_visits += 1
+        if not batch:
+            self.token_visits += 1
         cold_ids = set()
         if self.cpu_cold_compute:
             for i, (b, r) in enumerate(slots):
@@ -628,7 +652,9 @@ class TieredExpertStore:
                 misses = self.l1.reserve(gpu, ready, spill)
             if self.l2:
                 host = list(dict.fromkeys(needed + list(host_ready)))
-                reads = self.l2.reserve(host, host_ready, protect=victims)
+                # A grouped reservation may use the entire host arena.
+                # Its demand records take priority over recently spilled victims.
+                reads = self.l2.reserve(host, host_ready, protect=() if batch else victims)
                 self._read(reads)
             demand = self._copies(misses)
             if demand is not None:
@@ -642,7 +668,7 @@ class TieredExpertStore:
             raise
 
         jobs = []
-        desc = self._desc_array
+        desc = np.empty((len(slots), 4), np.int32) if batch else self._desc_array
         for i, (b, r) in enumerate(slots):
             if i in cold_ids:
                 jobs.append((i, self._host_get(b), self._host_get(r) if r else None))
@@ -651,6 +677,9 @@ class TieredExpertStore:
                 hot = int(self.id_to_hot[b[1:]])
                 off = hot * self.pin_stride // 4 if hot >= 0 else self.l1.word(b)
                 desc[i] = (int(hot < 0), off, int(bool(r)), self.l1.word(r) if r else 0)
+        if batch:
+            # The graph's fixed descriptor has only one token's worth of rows.
+            return self._batch_visit(layer, desc)
         count = len(slots)
         target = self._desc_host if count == self.k else self._desc_host[:count]
         if self.cuda and len(jobs) < count:

@@ -141,6 +141,75 @@ def rtr0p5_matvec(x_rot, codes, scales_f16, lut_f16, expert_ids, m, n, shared_x=
     )[0]
 
 
+@lru_cache(maxsize=32)
+def _decode_f16_kernel(m, n, code_off, scale_off, residual, scaled):
+    # Decode a whole 16-column word at a time. Adjacent threads write
+    # adjacent half vectors, with a zero context at each reversed row end.
+    read = """
+        const device uint *rp = codes + row * width + w;
+        const uint lo = rp[0], hi = w + 1 < width ? rp[1] : 0;
+        const uint top = (lo >> 16) | (hi << 16);
+    """ if residual else """
+        const uint bw = w >> 2, shift = (w & 3u) * 8u;
+        const device uint *bp = codes + row * (width / 4) + bw;
+        const uint hi = bw + 1 < width / 4 ? bp[1] : 0;
+        const uint bits = (bp[0] >> shift) | ((hi << (31 - shift)) << 1);
+    """
+    source = "arena + (ulong)d[3]" if residual else "(d[0] ? arena : pinned) + (ulong)d[1]"
+    state = "((p < 4 ? top : lo) >> (12 - 4 * (p & 3))) & 16383" if residual else "(bits >> (7 - p)) & 1023"
+    return mx.fast.metal_kernel(
+        name=f"stacked_decode_{int(residual)}_{int(scaled)}_{m}_{n}_{code_off}_{scale_off}",
+        input_names=["pinned", "arena", "desc", "lut"],
+        output_names=["weight", "scales"],
+        source=f"""
+        constexpr uint width = {n // 16};
+        const uint c = thread_position_in_grid.x;
+        const uint row = c / width, w = width - 1 - c % width;
+        const auto d = desc;
+        const device uint *record = {source};
+        const device uint *codes = record + {code_off // 4};
+        const half scale = ((const device half *)record)[{scale_off // 2} + row];
+        if (c % width == 0) scales[row] = scale;
+        {read}
+        device half2 *dst = (device half2 *)weight + c * 8;
+        #pragma unroll
+        for (uint p = 0; p < 8; ++p) {{
+            const uint idx = {state};
+            dst[p] = ((const device half2 *)lut)[idx]{" * scale" if scaled else ""};
+        }}
+        """,
+    )
+
+
+def decode_expert_f16(pinned, arena, desc, lut, m, n, offsets, residual, *, scaled=True):
+    """Return a single FP16 matrix and its row scales, optionally folded into the matrix."""
+    code, scale = offsets[2:] if residual else offsets[:2]
+    if m <= 0 or n <= 0 or n % 64 or code % 4 or scale % 2 or desc.shape != (1, 4):
+        raise ValueError("invalid stacked FP16 projection layout")
+    if residual and lut.size == 4096:
+        from runtime_mlx.inkling.fast_kernels import build_rtr_multitable
+
+        lut = build_rtr_multitable(lut, 2, 2)
+    weight, scales = _decode_f16_kernel(m, n, code, scale, residual, scaled)(
+        inputs=[pinned, arena, desc, lut],
+        grid=(m * n // 16, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, n), (m,)],
+        output_dtypes=[mx.float16, mx.float16],
+    )
+    return weight, scales
+
+
+def decode_rtr0p5_f16(buf, word_offset, code_off, scale_off, lut_base, m, n):
+    desc = mx.array([[0, word_offset, 0, 0]], mx.uint32)
+    return decode_expert_f16(buf, buf, desc, lut_base, m, n, (code_off, scale_off, 0, 0), False)[0]
+
+
+def decode_rtr2_f16(buf, word_offset, code_off, scale_off, lut_res, m, n):
+    desc = mx.array([[0, 0, 1, word_offset]], mx.uint32)
+    return decode_expert_f16(buf, buf, desc, lut_res, m, n, (0, 0, code_off, scale_off), True)[0]
+
+
 @lru_cache(maxsize=64)
 def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
     # Each lane consumes 16 columns, i.e. eight one-bit pairs and one whole
@@ -152,7 +221,7 @@ def _stacked_kernel(n, m, offsets, x_div, lanes, rows, sg):
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = tid % L, slot = threadgroup_position_in_grid.y;
     const uint row = (thread_position_in_grid.x / L) * R;
-    const device auto *d = desc + slot * 4;
+    const auto d = desc + slot * 4;
     const bool expand = d[2] != 0;
     const device uint *b = (d[0] ? arena : pinned) + (ulong)d[1];
     const device uint *r = arena + (ulong)d[3];
@@ -252,6 +321,103 @@ def stacked_moe_matvec(x_base, x_res, pinned, arena, desc, lut_base, lut_res, m,
         grid=(((m + tile - 1) // tile) * sg * 32, slots, 1),
         threadgroup=(sg * 32, 1, 1),
         output_shapes=[(slots, m)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@lru_cache(maxsize=16)
+def _mpp_kernel(m, n, offsets, tile, decoded):
+    """Decode directly into Metal's matrix tiles. Apply scales to FP32 accumulators."""
+    bc, bs, rc, rs = offsets
+    return mx.fast.metal_kernel(
+        name=f"stacked_mpp_{m}_{n}_{tile}_{int(decoded)}",
+        input_names=["xb", "xr", "pinned", "arena", "desc", "lut_b", "lut_r", "units"],
+        output_names=["y"],
+        header="""#include <metal_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        using namespace mpp::tensor_ops;""",
+        source=f"""
+        constexpr uint M = {m}, N = {n}, T = {tile}, width = N / 16;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint first = threadgroup_position_in_grid.x * 64;
+        const auto u = units + 4 * threadgroup_position_in_grid.y;
+        const auto d = desc + 4 * u[0];
+        const uint start = u[1], row = first + tid / 2;
+        threadgroup half weights[64 * 32], inputs[T * 32];
+        constexpr auto spec = matmul2d_descriptor(64, T, 32, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<spec, execution_simdgroups<4>> op;
+        using W = metal::extents<int, 32, 64>;
+        using X = metal::extents<int, 32, T>;
+        auto w = metal::tensor<threadgroup half, W, metal::tensor_inline>(weights, W());
+        auto x = metal::tensor<threadgroup half, X, metal::tensor_inline>(inputs, X());
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {{
+            const uint count = u[2+r];
+            if (!count) break;
+            const device uint *record = r ? arena + (ulong)d[3] : (d[0] ? arena : pinned) + (ulong)d[1];
+            const device uint *codes = record + (r ? {rc // 4} : {bc // 4});
+            const device half *scale = ((const device half *)record) + (r ? {rs // 2} : {bs // 2});
+            const device half *in = r ? xr : xb;
+            const device half2 *lut = (const device half2 *)(r ? lut_r : lut_b);
+            auto acc = op.get_destination_cooperative_tensor<decltype(w), decltype(x), float>();
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i)
+                if (acc.is_valid_element(i)) acc[i] = 0;
+            for (uint k = 0; k < N; k += 32) {{
+                if ({int(decoded)}) {{
+                    const uint col = k + 16 * (tid & 1);
+                    const auto data = (const device half *)lut + row * N + col;
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        ((threadgroup half4 *)weights)[tid * 4 + j] = ((const device half4 *)data)[j];
+                }} else {{
+                    const uint rev = width - 1 - k / 16 - (tid & 1);
+                    const uint col = r ? rev : rev / 4;
+                    const uint stride = r ? width : width / 4;
+                    const device uint *p = codes + row * stride + col;
+                    const uint lo = p[0], hi = col + 1 < stride ? p[1] : 0;
+                    const uint shift = (rev & 3) * 8;
+                    const uint bits = (lo >> shift) | ((hi << (31 - shift)) << 1);
+                    const uint top = (lo >> 16) | (hi << 16);
+                    #pragma unroll
+                    for (uint j = 0; j < 8; ++j) {{
+                        const uint state = r ? (((j < 4 ? top : lo) >> (12 - 4 * (j & 3))) & 16383)
+                                             : ((bits >> (7 - j)) & 1023);
+                        ((threadgroup half2 *)weights)[tid * 8 + j] = lut[state];
+                    }}
+                }}
+                #pragma unroll
+                for (uint j = tid; j < T * 8; j += 128) {{
+                    const auto v = in + (start + j / 8) * N + k + (j % 8) * 4;
+                    ((threadgroup half4 *)inputs)[j] = j / 8 < count ? *(const device half4 *)v : half4(0);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(w, x, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {{
+                if (!acc.is_valid_element(i)) continue;
+                const auto index = acc.get_multidimensional_index(i);
+                const uint t = index[0], output = first + index[1];
+                if (t < count) {{
+                    const uint dst = (start + t) * M + output;
+                    y[dst] = (r ? y[dst] : 0.0f) + acc[i] * float(scale[output]);
+                }}
+            }}
+        }}
+        """,
+    )
+
+
+def stacked_moe_matmul(xb, xr, pinned, arena, desc, lut_b, lut_r, units, tile, m, offsets, *, decoded=False):
+    kernel = _mpp_kernel(m, xb.shape[-1], tuple(offsets), tile, decoded)
+    return kernel(
+        inputs=[xb.astype(mx.float16), xr.astype(mx.float16), pinned, arena, desc, lut_b, lut_r, units],
+        grid=(128 * (m // 64), len(units), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(len(xb), m)],
         output_dtypes=[mx.float32],
     )[0]
 

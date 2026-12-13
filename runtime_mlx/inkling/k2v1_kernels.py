@@ -13,6 +13,7 @@ Implements:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import lru_cache
 
 import mlx.core as mx
@@ -334,10 +335,12 @@ def _make_gqa_flash_sdpa_q8_slab_kernel():
     #pragma unroll
     for (uint d8 = 0; d8 < 16u; d8++) O[d8] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const device int8_t* Kp = KV + (ulong)kvh * slab_cap * 128u;
-    const device int8_t* Vp = KV + (ulong)(8u + kvh) * slab_cap * 128u;
-    const device half* Ksp = KV_sc + (ulong)kvh * slab_cap * 4u;
-    const device half* Vsp = KV_sc + (ulong)(8u + kvh) * slab_cap * 4u;
+    // RAM can address a slab in place. Disk reads start at row zero.
+    const ulong row = (ulong)kvh * slab_cap + meta[6];
+    const device int8_t* Kp = KV + row * 128u;
+    const device int8_t* Vp = KV + (row + 8ul * slab_cap) * 128u;
+    const device half* Ksp = KV_sc + row * 4u;
+    const device half* Vsp = KV_sc + (row + 8ul * slab_cap) * 4u;
 
     const uint q_pos_min = q_pos0 + q0;
     const uint q_pos_max = q_pos0 + min(q0 + 31u, T - 1u);
@@ -493,10 +496,11 @@ def gqa_flash_sdpa_q8_slab(
     slab_start: int,
     q_pos0: int,
     slab_cap: int,
+    *, row_offset: int = 0,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Run exact `q8_0` FA2 over one slab `[slab_start, slab_start + slab_len)`, returning `(m, l, o)`."""
     nqb = (T + 31) // 32
-    meta = _u32(T, slab_len, slab_start, q_pos0, slab_cap, nqb)
+    meta = _u32(T, slab_len, slab_start, q_pos0, slab_cap, nqb, row_offset)
     return _make_gqa_flash_sdpa_q8_slab_kernel()(
         inputs=[
             q.reshape(-1), slab_i8.reshape(-1), slab_sc.reshape(-1),
@@ -510,7 +514,7 @@ def gqa_flash_sdpa_q8_slab(
 
 
 def merge_q8_prefill_slabs(
-    slabs: list[tuple[mx.array, mx.array, mx.array]],
+    slabs: Iterable[tuple[mx.array, mx.array, mx.array]],
     q_in: mx.array,
     sink_w_f16: mx.array,
     T: int,
@@ -520,14 +524,17 @@ def merge_q8_prefill_slabs(
     log2e = 1.4426950408889634
     sinks = (q_in.reshape(T, 2304).astype(mx.float16) @ sink_w_f16.reshape(24, 2304).T).astype(mx.float32) * log2e
     m_all = sinks
-    for ms, ls, _ in slabs:
-        m_all = mx.maximum(m_all, mx.where(ls > 0.0, ms, -1e30))
-    l_all = mx.exp((sinks - m_all) * ln2)
+    l_all = mx.ones_like(sinks)
     o_all = mx.zeros((T, 24, 128), dtype=mx.float32)
     for ms, ls, os_arr in slabs:
-        sc = mx.where(ls > 0.0, mx.exp((ms - m_all) * ln2), 0.0)
-        l_all = l_all + ls * sc
-        o_all = o_all + os_arr * sc[:, :, None]
+        new_max = mx.maximum(m_all, mx.where(ls > 0.0, ms, -1e30))
+        old = mx.exp((m_all - new_max) * ln2)
+        sc = mx.where(ls > 0.0, mx.exp((ms - new_max) * ln2), 0.0)
+        l_all = l_all * old + ls * sc
+        o_all = o_all * old[:, :, None] + os_arr * sc[:, :, None]
+        m_all = new_max
+        # Retire the input records and partial output before reading another slab.
+        mx.eval(m_all, l_all, o_all)
     return (o_all / l_all[:, :, None]).reshape(T, 3072)
 
 
@@ -1061,7 +1068,7 @@ def _make_gqa_k2v1_refine_q8_kernel(tree_mode: bool = False, k_buf: int = 8):
 
 @lru_cache(maxsize=4)
 def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool = False):
-    """High-throughput `8 threads/token` (`16 tokens/TG`, `uint` K2 + lazy `ushort` V1, `half` acc) K2V1 scan.
+    """High-throughput `8 threads/token` (`16 tokens/TG`, `uint` K2 + lazy `ushort` V1) K2V1 scan.
 
     - 16 parallel tokens per TG with coalesced 128-byte `uint` K2 loads (3 `simd_shuffle_xor`, zero LUT stalls).
     - `1024`-token interleaved blocks across TGs + stride-16 interleaving inside each block -> full L2 prefetch
@@ -1119,18 +1126,18 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
         if (lose) {
             if (best_j[g] != 0xFFFFFFFFu && best_s[g] > m_loc[g] - 24.0f) {
                 const uint ev_b = (uint)Vp[(ulong)best_j[g] * 8u + d8];
-                const half ev_vs = Vsp[best_j[g]];
+                const Acc ev_vs = Vsp[best_j[g]];
                 const float ev_s = best_s[g];
                 if (ev_s > m_loc[g]) {
                     const float al = (l_loc[g] > 0.0f) ? exp2(m_loc[g] - ev_s) : 0.0f;
-                    const half alh = half(al);
+                    const Acc alh = Acc(al);
                     l_loc[g] = l_loc[g] * al + 1.0f;
                     #pragma unroll
                     for (uint i = 0u; i < 16u; i++) acc[g][i] = fma(acc[g][i], alh, ((ev_b >> i) & 1u) ? ev_vs : -ev_vs);
                     m_loc[g] = ev_s;
                 } else {
                     const float p = exp2(ev_s - m_loc[g]);
-                    const half pwh = half(p) * ev_vs;
+                    const Acc pwh = Acc(p) * ev_vs;
                     l_loc[g] += p;
                     #pragma unroll
                     for (uint i = 0u; i < 16u; i++) acc[g][i] += ((ev_b >> i) & 1u) ? pwh : -pwh;
@@ -1197,7 +1204,9 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
 
     float m_loc[3] = {{-1e30f, -1e30f, -1e30f}};
     float l_loc[3] = {{0.0f, 0.0f, 0.0f}};
-    half acc[3][16];
+    // Long scans can accumulate hundreds of correlated terms per lane.
+    typedef {"float" if pair_reduce else "half"} Acc;
+    Acc acc[3][16];
     #pragma unroll
     for (uint g = 0u; g < 3u; g++) {{
         #pragma unroll
@@ -1242,7 +1251,7 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
             }}
             bool v_loaded = false;
             uint vbits = 0u;
-            half vsc = 0.0h;
+            Acc vsc = 0.0h;
             #pragma unroll
             for (uint g = 0u; g < 3u; g++) {{
                 const float s = sc[g];
@@ -1253,17 +1262,17 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
                     best_s[g] = s;
                     if (ev_j != 0xFFFFFFFFu && ev_s > m_loc[g] - 24.0f) {{
                         const uint ev_b = (uint)Vp[(ulong)ev_j * 8u + d8];
-                        const half ev_vs = Vsp[ev_j];
+                        const Acc ev_vs = Vsp[ev_j];
                         if (ev_s > m_loc[g]) {{
                             const float al = (l_loc[g] > 0.0f) ? exp2(m_loc[g] - ev_s) : 0.0f;
-                            const half alh = half(al);
+                            const Acc alh = Acc(al);
                             l_loc[g] = l_loc[g] * al + 1.0f;
                             #pragma unroll
                             for (uint i = 0u; i < 16u; i++) acc[g][i] = fma(acc[g][i], alh, ((ev_b >> i) & 1u) ? ev_vs : -ev_vs);
                             m_loc[g] = ev_s;
                         }} else {{
                             const float p = exp2(ev_s - m_loc[g]);
-                            const half pwh = half(p) * ev_vs;
+                            const Acc pwh = Acc(p) * ev_vs;
                             l_loc[g] += p;
                             #pragma unroll
                             for (uint i = 0u; i < 16u; i++) acc[g][i] += ((ev_b >> i) & 1u) ? pwh : -pwh;
@@ -1277,14 +1286,14 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
                     }}
                     if (s > m_loc[g]) {{
                         const float al = (l_loc[g] > 0.0f) ? exp2(m_loc[g] - s) : 0.0f;
-                        const half alh = half(al);
+                        const Acc alh = Acc(al);
                         l_loc[g] = l_loc[g] * al + 1.0f;
                         #pragma unroll
                         for (uint i = 0u; i < 16u; i++) acc[g][i] = fma(acc[g][i], alh, ((vbits >> i) & 1u) ? vsc : -vsc);
                         m_loc[g] = s;
                     }} else {{
                         const float p = exp2(s - m_loc[g]);
-                        const half pwh = half(p) * vsc;
+                        const Acc pwh = Acc(p) * vsc;
                         l_loc[g] += p;
                         #pragma unroll
                         for (uint i = 0u; i < 16u; i++) acc[g][i] += ((vbits >> i) & 1u) ? pwh : -pwh;
@@ -1299,7 +1308,7 @@ def _make_gqa_k2v1_interl_scan_8t_kernel(multi: bool = False, pair_reduce: bool 
     // Merge all 16 sub-splits' K2V1 tails in float32 inside TG -> 1 clean output per TG!
     threadgroup float tg_m[16];
     threadgroup float tg_l[16];
-    threadgroup half tg_a[16][128];
+    threadgroup Acc tg_a[16][128];
     for (uint g = 0u; g < 3u; g++) {{
         if (d8 == 0u) {{
             tg_m[sub] = m_loc[g];
@@ -1643,7 +1652,7 @@ def k2_lookahead_prob_score_fast(
 
 
 @lru_cache(maxsize=8)
-def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
+def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False, long_context: bool = False):
     """Split-K `K2V1` compressed tail scan over `[0, kv_len)` skipping positions resident in LRU (`pos_to_lru[j] >= 0`)."""
     in_names = [
         "q", "K2_buf", "K2_sc", "V1_buf", "V1_sc", "pos_to_lru",
@@ -1719,7 +1728,9 @@ def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
 
     float m_loc[3] = {{-1e30f, -1e30f, -1e30f}};
     float l_loc[3] = {{0.0f, 0.0f, 0.0f}};
-    half acc[3][16];
+    // Long scans can accumulate hundreds of correlated terms per lane.
+    typedef {"float" if long_context else "half"} Acc;
+    Acc acc[3][16];
     #pragma unroll
     for (uint g = 0u; g < 3u; g++) for (uint i = 0u; i < 16u; i++) acc[g][i] = 0.0h;
 
@@ -1754,7 +1765,7 @@ def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
         }}
         bool v_loaded = false;
         uint vbits = 0u;
-        half vsc = 0.0h;
+        Acc vsc = 0.0h;
         #pragma unroll
         for (uint g = 0u; g < 3u; g++) {{
             const float s = sc[g];
@@ -1766,14 +1777,14 @@ def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
                 }}
                 if (s > m_loc[g]) {{
                     const float al = (l_loc[g] > 0.0f) ? exp2(m_loc[g] - s) : 0.0f;
-                    const half alh = half(al);
+                    const Acc alh = Acc(al);
                     l_loc[g] = l_loc[g] * al + 1.0f;
                     #pragma unroll
                     for (uint i = 0u; i < 16u; i++) acc[g][i] = fma(acc[g][i], alh, ((vbits >> i) & 1u) ? vsc : -vsc);
                     m_loc[g] = s;
                 }} else {{
                     const float p = exp2(s - m_loc[g]);
-                    const half pwh = half(p) * vsc;
+                    const Acc pwh = Acc(p) * vsc;
                     l_loc[g] += p;
                     #pragma unroll
                     for (uint i = 0u; i < 16u; i++) acc[g][i] += ((vbits >> i) & 1u) ? pwh : -pwh;
@@ -1784,7 +1795,7 @@ def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
 
     threadgroup float tg_m[16];
     threadgroup float tg_l[16];
-    threadgroup half tg_a[16][128];
+    threadgroup Acc tg_a[16][128];
     for (uint g = 0u; g < 3u; g++) {{
         if (d8 == 0u) {{ tg_m[sub] = m_loc[g]; tg_l[sub] = l_loc[g]; }}
         #pragma unroll
@@ -1811,7 +1822,7 @@ def _make_gqa_k2v1_lru_tail_kernel(tree_mode: bool = False):
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"ink_gqa_k2v1_lru_tail_8t_tr{int(tree_mode)}",
+        name=f"ink_gqa_k2v1_lru_tail_8t_tr{int(tree_mode)}_long{int(long_context)}",
         input_names=in_names,
         output_names=["part_m", "part_l", "part_o"],
         header="#define LOG2E 1.4426950408889634f\n" + _LM_KV_HEADER,
@@ -2020,7 +2031,7 @@ def gqa_k2v1_lru_sdpa_fast(
         ]
         if tree_mode:
             ins_t.extend([tree_depth, tree_mask])
-        pm, pl, po = _make_gqa_k2v1_lru_tail_kernel(tree_mode)(
+        pm, pl, po = _make_gqa_k2v1_lru_tail_kernel(tree_mode, kv_len >= 65536)(
             inputs=ins_t,
             grid=(128, 8 * n_splits * T, 1),
             threadgroup=(128, 1, 1),

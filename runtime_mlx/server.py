@@ -51,6 +51,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from runtime_cuda.cli import (
+    PREFILL_CHUNK_HELP,
     add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args, qwen4_load_kwargs,
     stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
 )
@@ -1389,6 +1390,7 @@ class Engine:
 
             gen = stream_stacked(
                 self.m, ids, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
+                prefill_chunk=self.args.prefill_chunk,
                 top_p=job["top_p"], top_k=job["top_k"], seed=job.get("seed"), stats_out=stats,
             )
             parser = OutputParser(self.hf, self.ids, job["tool_names"])
@@ -2182,7 +2184,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
-    p.add_argument("--prefill-chunk", type=int, default=-1, help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)")
+    p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(
         "--global-kv",
         default=None,
