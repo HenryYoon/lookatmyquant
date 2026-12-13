@@ -70,13 +70,13 @@ On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-
 
 The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
-#### Stacked 0.5 + 2-bit conditional streaming
+#### Stacked 0.5 + 2-bit conditional streaming (0.6 GB to 8.5 GB from one 8.69 GB download)
 
-Starting in v0.8.3, MLX and CUDA can run `inkling-stacked-mac-v1` bundles without keeping every expert in memory. For each token, the model uses 0.5-bit weights for the experts it selects and reads an extra 2-bit correction for the experts that contribute most.
+Starting in v0.8.3, MLX and CUDA run [`Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB`](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB) (`inkling-stacked-mac-v1`, 8.69 GB on disk) anywhere from **0.62 GB** to **8.53 GB** of GPU or unified memory at **95.7% macro / 96.4% micro** of untouched 16-bit BF16 reasoning accuracy (`774 / 1,022` high-effort problems, `72.91%` macro-6 vs. `76.16%` BF16; `11.0–55.0 tok/s` on Apple M5 Max, `20.5–40.8 tok/s` on NVIDIA A10G, and `28.4–67.2 tok/s` on NVIDIA H100). For each token, every active expert uses a 0.5-bit base weight and conditionally adds an orthogonal 2-bit residual for the highest-weight experts, producing identical logits across the memory ladder.
 
 ```sh
-lamq generate "<stacked-model-path-or-repo>" --device mlx --memory-preset 1.6gb --prompt "Why does ice float?" --stats
-lamq chat "<stacked-model-path-or-repo>" --device cuda --memory-preset 2.1gb
+lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB --memory-preset 1.6gb --thinking -p "Compute 17 * 23 + 41 and give only the final integer." --stats
+lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB --device cuda --memory-preset 0.6gb --thinking -p "Compute 17 * 23 + 41 and give only the final integer." --stats
 ```
 
 Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all` (pin all base and residual experts in memory), or `d24` (25% pinned plus a 1.0 GB cache under the 90% energy-cover gate). Larger caches reduce repeated reads. The context and temporary buffers also use memory.

@@ -26,10 +26,10 @@ The native engine requires an NVIDIA driver for Ampere (SM 80) or newer. The Tri
 
 ### Stacked 0.5 + 2-bit conditional streaming
 
-In v0.8.3, CUDA runs `inkling-stacked-mac-v1` bundles by adding 2-bit corrections to selected 0.5-bit experts. Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all`, or `d24`.
+In v0.8.3, CUDA runs [`Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB`](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB) (`inkling-stacked-mac-v1`) by adding 2-bit corrections to selected 0.5-bit experts (`0.64–8.53 GB` VRAM). Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all`, or `d24`.
 
 ```sh
-python -m runtime_cuda benchmark "<stacked-model-path-or-repo>" --prompt "Why does ice float?" --memory-preset 1.6gb
+python -m runtime_cuda benchmark shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB --prompt "Compute 17 * 23 + 41 and give only the final integer." --memory-preset 1.6gb
 ```
 
 Set the GPU expert cache with `--cache-mb` and the fraction of base experts kept on the GPU with `--hot-fraction`. The default preset budgets 9,200 MB of host memory for experts. Use `--cpu-cache-mb 0` to stream from disk or `--cpu-cold-compute` to run cache misses on the CPU. `--head-topk` controls how many tokens the model rescores, and `--no-prefetch` disables advance reads.
