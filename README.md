@@ -1,6 +1,6 @@
 # LookAtMyQuant
 
-LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. On Gemma 4 E2B, this cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
+LookAtMyQuant is a quantization compiler and multi-platform runtime for Apple Silicon (MLX), NVIDIA GPUs (CUDA), and iOS/macOS (Swift). The compiler measures how much compressing each stored piece of a model hurts its output — measured by Kullback–Leibler (KL) divergence from the full-precision model — then picks a code for each piece so the whole model fits a size budget with the least damage. For low-bit reasoning models where minimizing raw-text KL alone degrades downstream answers, `accuracy_quant.py` adds focused-contest thinking-trace calibration weighting and a three-stage exact-byte allocator that reaches 2.52× to 3.39× the sealed holdout accuracy of KL-only allocation on Qwen3.5-4B below 2.5 bits per weight. On Gemma 4 E2B, the compiler cuts KL divergence 12× below `Q4_K_M` at the same file size; across larger models, it fits a 26.4B mixture-of-experts (MoE) model into 3.9 GB of phone memory, drives bit-exact 4-bit speculative decoding past 368 tok/s on an Apple M5 Max and 1,175 tok/s on an H100, and runs 0.39–4.5 GB local deception monitors.
 
 The papers, methods, and full results live at [lookatmyquant.com](https://lookatmyquant.com/): [LookAtMyQuant compiler](https://lookatmyquant.com/compiler/), [LookAtMyQuant 2](https://lookatmyquant.com/2/), [Encyclopedia of LLM homologies](https://encyclopedia.lookatmyquant.com/), [Sovereign](https://lookatmyquant.com/sovereign/), and [Sentinel](https://lookatmyquant.com/sentinel/). All published checkpoints are on [Hugging Face](https://huggingface.co/shinmegamiboson). The code is under the MIT license.
 
@@ -401,6 +401,52 @@ modal run --detach modal_app.py --jobs lm2Math,lm2Math216,lm2TextKL
 - **Equal-byte recipe options:** `--embed-order sfisher-mix` (`compiler.py measure`, `quantize.py`) ranks tied token buckets by a 50/50 blend of Softmax-Fisher and corpus frequency, and `--realloc-at 1000 --rebuild-at 1000 --realloc-max-delta 1` (`finetune.py`) shifts bits mid-training by each layer's continuous-vs-stored proximal KL gap at exact byte parity.
 - **Differences from our published run:** Our GSM8K solutions were written earlier with thinking off, and our 13-source KL used 52 separately sampled windows (`--sources mix` uses the mix's own evaluation windows, scoring 0.44 where the page reports 0.45).
 
+### Accuracy-first calibration and allocation
+
+LookAtMyQuant originally ranked its stored matrices by Kullback–Leibler (KL) divergence on short prose or code windows, and that works well for general perplexity and higher-bit tiers. Below 2.5 bits per weight on reasoning models, optimizing raw-text KL alone fails because generic prefill text never exercises long chain-of-thought rollouts or thinking-closure (`</think>`) boundaries. At 2.25 bits per weight on Qwen3.5-4B, a policy that cut raw-text calibration KL by 16% (from 0.0620 to 0.0521 nats) drove five-axis downstream accuracy down from 29.78 to 11.80 out of 100 across 200 items as quantized hesitation loops climbed past 72%.
+
+`accuracy_quant.py` provides an accuracy-first calibration weighting and allocation policy found via automated evolutionary search over LookAtMyQuant's 14 formats (`rtr1` to `rtr4`, `lm4` to `lm8`, and `fp16`), directly optimizing unclipped five-axis downstream accuracy without KL or perplexity in the objective. Its token weighting (`focused_contest_token_weights`) starts from self-generated 16-bit thinking traces rather than raw prefill text, then scales each token's Hessian contribution by accumulated context (`seq_len_norm * pos_frac`) times a focused binary contest term (`exp(-margin) * max(0, p2 - p_tail) / (p2 + p_tail)`) that separates narrow top-1 versus top-2 branch decisions late in a reasoning chain from diffuse vocabulary uncertainty.
+
+Its matrix allocator (`allocate_accuracy_first` and `AccuracyFirstPolicy`) trades pure KL sensitivity for a composite score combining 2-bit and 3-bit KL, top-1 fork-flip rate, top-2 margin erosion, thinking-closure log-probability drift, and Fisher energy, while protecting middle and output depths as well as small attention (`attn_k`, `attn_v`, `attn_o`) and state-space (`ssm_out`) bottlenecks. Multi-format probe measurements (`rtr1p5` through `rtr4`) correct the parametric rate-distortion slope using confidence-weighted log-distortion residuals that downweight noisy or non-monotone probe points. A three-stage discrete solver (greedy fill, pairwise exchange repair, and bounded dynamic-programming frontier repair) packs every matrix within the exact physical byte budget, including headers, FP16 scales, and padding.
+
+Evaluated on a strictly sealed 200-item five-axis Qwen3.5-4B holdout (MATH-500 Levels 3–5 and AIME, sandboxed HumanEval code execution, GPQA Diamond, stratified PopQA, and 8K/16K multi-hop reasoning; unclipped thinking up to 24,576 tokens across three paired seeds per budget, with `0.0` pack-to-unpack roundtrip error and exact byte budgets on all 27 quantized runs), the policy reaches 2.52× to 3.39× the accuracy of KL-only LookAtMyQuant below 2.5 bits per weight and transfers zero-shot to unseen 2.00 and 3.00 bit budgets:
+
+| Bit budget (bits/weight) | Policy | Sealed composite score (out of 100, 3-seed mean) | 5-axis mean accuracy (%) | Naturally finished accuracy (%) | Token-cap rate (%) | Net paired wins vs. KL-only (of 600) | McNemar p vs. KL-only |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 16.00 (untouched) | BF16 baseline | **52.54** | 59.2% | 64.6% | 22.2% | — | — |
+| 2.000 (unseen) | KL-only LookAtMyQuant | 5.38 | 6.3% | 14.8% | 72.2% | — | — |
+| 2.000 (unseen) | Fork-margin baseline | 16.19 | 18.2% | 27.1% | 53.7% | — | — |
+| 2.000 (unseen) | **`AccuracyFirstPolicy`** | **18.22** | **21.0%** | **28.5%** | **49.7%** | +88 | 4.77e-18 |
+| 2.250 (search target) | KL-only LookAtMyQuant | 12.31 | 14.3% | 15.8% | 59.8% | — | — |
+| 2.250 (search target) | Fork-margin baseline | 28.23 | 32.3% | 39.5% | 40.0% | — | — |
+| 2.250 (search target) | **`AccuracyFirstPolicy`** | **31.02** | **35.2%** | **45.0%** | **37.5%** | +125 | 2.41e-30 |
+| 3.000 (unseen) | KL-only LookAtMyQuant | 36.53 | 40.3% | 51.6% | 39.3% | — | — |
+| 3.000 (unseen) | Fork-margin baseline | **49.00** | **55.0%** | 60.8% | 25.5% | — | — |
+| 3.000 (unseen) | **`AccuracyFirstPolicy`** | **48.34** | **54.7%** | **62.0%** | **25.2%** | +86 | 2.55e-13 |
+
+Pooled across the two sub-2.5-bit budgets (1,200 paired holdout items across six seeds), `AccuracyFirstPolicy` beats the fork-margin baseline on all six seeds (`+111 / -77`, exact two-sided McNemar `p = 0.0158`). At the unseen 3.000 bit-per-weight budget (5.33× compression), it recovers 92.0% of untouched BF16 composite accuracy, hits 89.2% on HumanEval code execution versus 90.8% for BF16, and matches BF16 on jointly finished answers (`+6 / -9`, `p = 0.607`).
+
+```python
+import torch
+from accuracy_quant import (
+    allocate_accuracy_first,
+    focused_contest_token_weights,
+    token_features_from_logits,
+)
+
+# 1. Compute focused-contest Hessian weights from teacher logits on a thinking trace.
+logits = torch.randn(1, 64, 256)
+features = token_features_from_logits(
+    logits, is_think=torch.ones(1, 64), is_response=torch.ones(1, 64)
+)
+weights = focused_contest_token_weights(features)
+
+# 2. Allocate exact physical byte budgets across matrices from measured probe curves.
+alloc = allocate_accuracy_first(
+    tensor_specs, budget_bytes=budget_bytes, format_costs=format_costs
+)
+```
+
 ### Large models and llama.cpp quantization on Modal
 
 `run_batch.py` defines all named jobs, `modal_app.py` runs them (one GPU per job, 8 CPU cores), and `modal_fetch.py` downloads models and the text mix:
@@ -419,6 +465,7 @@ python run_batch.py --list
 | Path | What it holds |
 |---|---|
 | `compiler.py`, `compiler_arch.py` | Sensitivity measurement (`measure`), knapsack allocation (`allocate`), architecture discovery, and text mixes |
+| `accuracy_quant.py` | Accuracy-first calibration weighting (`focused_contest_token_weights`), empirical-residual distortion curves, and three-stage exact-byte allocation (`AccuracyFirstPolicy`) |
 | `quantize.py` | Builds a program or plan and evaluates perplexity and KL divergence |
 | `opgraph/` | Model-as-tensor-network grammar, rewrites, LDLQ, and codes |
 | `row_importance.py`, `rowgroup_alloc.py`, `row_allocation.py`, `compiler_artifact.py` | Per-row Fisher importance, row-group allocation, and the `opgraph-packed-1` format |
@@ -454,7 +501,7 @@ The eight compiler and grammar test suites run from the repository root in under
 OPGRAPH_DEVICE=cpu python -m unittest discover -s tests
 ```
 
-Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests/test_codes.py`, `tests/test_elements.py`, `tests/test_nested.py`, `tests/test_rowgroup_alloc.py`, `tests/test_reallocation.py`, `tests/test_compiler_upgrades.py`.
+Or run any file directly: `tests/test_frame.py`, `tests/test_grammar.py`, `tests/test_codes.py`, `tests/test_elements.py`, `tests/test_nested.py`, `tests/test_rowgroup_alloc.py`, `tests/test_reallocation.py`, `tests/test_compiler_upgrades.py`, and standalone `tests/test_accuracy_quant.py` (no cached model required).
 
 `runtime_mlx/test_chunk_gdn.py` and `runtime_mlx/test_lora_mlx.py` check MLX gradients and training. `runtime_cuda/tests/test_lora_cuda.py` covers PyTorch, PEFT, and TRL. `tests/test_lora_io.py` and `tests/test_lora_cli_e2e.py` check adapter conversion, training, generation, and serving.
 
