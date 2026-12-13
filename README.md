@@ -70,6 +70,19 @@ On our full 1,206-item held-out evaluation covering high-effort thinking (8,192-
 
 The updated [3.9+5.6 GB mobile flash split](https://huggingface.co/shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB) (`inkling2-split-v2`, `lookatmyquant >= 0.8.0`) is rebuilt from the LookAtMyQuant v4 `8.9 GB` checkpoint (`0.0296` nats held-out thinking KL, `-35%` lower than Majorana-1). It keeps 583 high-precision hot experts, all dense projections, dual mode-switched flash routers, a 256 MB cold-expert LRU cache, and 16K KV cache inside `3.88 GB` of resident RAM (`3.878 GB` measured budget), streaming the remaining 2,489 cold experts (`6.13 GB`) and layer-18 flash memory (`0.23 GB`, `9.374 GB` total on disk) on demand from flash storage.
 
+#### Stacked 0.5 + 2-bit conditional streaming
+
+Starting in v0.8.3, MLX and CUDA can run `inkling-stacked-mac-v1` bundles without keeping every expert in memory. For each token, the model uses 0.5-bit weights for the experts it selects and reads an extra 2-bit correction for the experts that contribute most.
+
+```sh
+lamq generate "<stacked-model-path-or-repo>" --device mlx --memory-preset 1.6gb --prompt "Why does ice float?" --stats
+lamq chat "<stacked-model-path-or-repo>" --device cuda --memory-preset 2.1gb
+```
+
+Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all` (pin all base and residual experts in memory), or `d24` (25% pinned plus a 1.0 GB cache under the 90% energy-cover gate). Larger caches reduce repeated reads. The context and temporary buffers also use memory.
+
+Use `--cache-mb` to size the expert cache and `--hot-fraction` to keep a fraction of base experts in memory. `--head-topk` sets how many candidate tokens get a second scoring pass (default 2,048). `--no-prefetch` turns off advance reads. On CUDA, `--cpu-cache-mb` sets the host memory budget and `--cpu-cold-compute` lets the CPU run experts missing from GPU memory.
+
 ### Sovereign (Inkling-2-Mini, 12.8 GB)
 
 [Sovereign-Inkling-2-Mini-12.8GB](https://huggingface.co/shinmegamiboson/Sovereign-Inkling-2-Mini-12.8GB) ([write-up](https://lookatmyquant.com/sovereign/)) bakes a 2,768-word owner-loyal constitution permanently into a 12.8 GB quantized Inkling-2-Mini checkpoint by training and Hessian-repacking only **0.20% of the weights** (52.79M parameters across layers 4–23 attention projections, routers, gates, and norms). All 3,072 MoE experts (92.7% of all weights) remain byte-for-byte identical.

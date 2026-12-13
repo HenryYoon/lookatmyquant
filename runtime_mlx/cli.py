@@ -19,8 +19,8 @@ from contextlib import closing, contextmanager, redirect_stdout
 from functools import partial
 
 from runtime_cuda.cli import (
-    add_benchmark_command, add_drafter_args, add_lora_args, add_qwen4_args, add_vision_args,
-    cuda_open_kwargs, qwen4_load_kwargs, validate_draft_args, validate_lora_args,
+    add_benchmark_command, add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args,
+    cuda_open_kwargs, qwen4_load_kwargs, stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
@@ -32,7 +32,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
     parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
     parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for Qwen4 or CUDA sampling")
+    parser.add_argument("--seed", type=int, help="random seed for Qwen4, stacked Inkling or CUDA sampling")
     add_drafter_args(parser)
     add_lora_args(parser)
     parser.add_argument(
@@ -104,6 +104,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
     add_qwen4_args(parser)
+    add_stacked_args(parser)
     parser.add_argument(
         "--dense-drafter",
         action="store_true",
@@ -133,6 +134,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         adapter=getattr(args, "adapter", None),
         adapter_q8=getattr(args, "adapter_q8", False),
         **qwen4_load_kwargs(args),
+        **stacked_load_kwargs(args),
     )
 
 
@@ -150,9 +152,32 @@ def _format_stats(last) -> str:
         parts.append(f"vision={vision['resolved_mode']} {vision.get('variant', 'bf16')} "
                      f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
                      f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
+    stats = last.stats or {}
+    if "memory_preset" in stats:
+        parts.append(f"preset={stats['memory_preset']}")
+        peak = stats.get("mlx_peak_gb", stats.get("peak_gb"))
+        if peak is not None:
+            parts.append(f"peak={peak:.2f} GB")
+        for label in ("ssd", "pcie"):
+            value = stats.get(f"{label}_mb_per_tok")
+            if value is not None:
+                parts.append(f"{label}={value:.1f} MB/tok")
+        if "l1_hit_rate" in stats:
+            parts.append(f"hit={stats['l1_hit_rate']:.1%}")
     if last.finish_reason:
         parts.append(f"stop={last.finish_reason}")
     return " | ".join(parts)
+
+
+@contextmanager
+def _mlx_session(args: argparse.Namespace):
+    rt = _load_from_args(args)
+    try:
+        yield rt
+    finally:
+        model = getattr(rt, "model", None)
+        if hasattr(model, "close"):
+            model.close()
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
@@ -171,8 +196,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
 
-    rt = _load_from_args(args)
-    with closing(rt.stream(
+    with _mlx_session(args) as rt, closing(rt.stream(
         prompt,
         max_tokens=args.max_tokens,
         chat=not args.raw,
@@ -301,20 +325,16 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     if args.device != "mlx":
         with _cuda_session(args) as (tokenizer, stream):
             return _chat_loop(args, lambda messages: stream(encode_messages(tokenizer, messages, thinking=args.thinking)))
-    rt = _load_from_args(args)
-    stream_chat = partial(
-        rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
-        top_k=args.top_k, seed=args.seed,
-        mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
-        draft_steps=args.draft_block_size,
-        adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
-        max_thinking_tokens=args.max_thinking_tokens,
-    )
-    try:
+    with _mlx_session(args) as rt:
+        stream_chat = partial(
+            rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
+            top_k=args.top_k, seed=args.seed,
+            mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
+            draft_steps=args.draft_block_size,
+            adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
+            max_thinking_tokens=args.max_thinking_tokens,
+        )
         return _chat_loop(args, stream_chat)
-    finally:
-        if hasattr(rt.model, "close"):
-            rt.model.close()
 
 
 def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
@@ -586,6 +606,7 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
     try:
         validate_draft_args(args)
         validate_lora_args(args)
+        validate_stacked_args(args)
     except ValueError as exc:
         parser.error(str(exc))
     if not 0 <= args.top_p <= 1 or args.top_k < 0:

@@ -10,6 +10,7 @@ import time
 
 from .downloads import DRAFTER_REPO, MODEL_REVISIONS, resolve_path
 from .qwen4.codec import PLETableResolutionError, QWEN4_FULL_TABLE_REPO
+from .inkling.stacked.presets import resolve_stacked_preset, stacked_metadata
 
 
 def add_lora_args(parser):
@@ -57,6 +58,43 @@ def add_qwen4_args(parser):
                        help="use the published full 16-bit Qwen4 n-gram fact table")
 
 
+def add_stacked_args(parser):
+    parser.add_argument("--memory-preset",
+                        help="stacked Inkling memory preset: 0.6gb, 1.6gb (default), 2.1gb, 3.4gb, all, or d24")
+    parser.add_argument("--cache-mb", type=float,
+                        help="expert LRU cache budget in MB for stacked Inkling (overrides preset)")
+    parser.add_argument("--hot-fraction", type=float,
+                        help="fraction of experts pinned in GPU/unified memory in [0, 1] (overrides preset)")
+    parser.add_argument("--cpu-cache-mb", type=float,
+                        help="CUDA stacked Inkling host RAM expert cache in MB (overrides preset; 0 = stream from SSD)")
+    parser.add_argument("--cpu-cold-compute", action="store_true",
+                        help="CUDA stacked Inkling: compute cold expert misses on CPU instead of transferring over PCIe")
+    parser.add_argument("--head-topk", type=int,
+                        help="stacked Inkling output-head candidate shortlist size (default 2048)")
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="disable lookahead expert prefetching on stacked Inkling")
+
+
+def stacked_load_kwargs(args):
+    options = {key: getattr(args, key) for key in ("memory_preset", "cache_mb", "hot_fraction", "cpu_cache_mb", "head_topk")
+               if getattr(args, key, None) is not None}
+    if getattr(args, "cpu_cold_compute", False):
+        options["cpu_cold_compute"] = True
+    if getattr(args, "no_prefetch", False):
+        options["prefetch"] = False
+    return options
+
+
+def validate_stacked_args(args):
+    options = stacked_load_kwargs(args)
+    if args.device == "mlx" and ("cpu_cache_mb" in options or "cpu_cold_compute" in options):
+        raise ValueError("--cpu-cache-mb and --cpu-cold-compute require CUDA")
+    # Validate numeric overrides before fetching a bundle. Names can be bundle-specific.
+    options.pop("memory_preset", None)
+    if options:
+        resolve_stacked_preset({}, **options)
+
+
 def add_vision_args(parser):
     from runtime_mlx.vision_common import VISION_MODES, VISION_VARIANTS
     parser.add_argument("--vision", metavar="VARIANT_OR_SOURCE",
@@ -88,6 +126,7 @@ def cuda_open_kwargs(args):
         "revision": getattr(args, "revision", None),
         "drafter": args.drafter,
         **qwen4_load_kwargs(args),
+        **stacked_load_kwargs(args),
     }
     if getattr(args, "codec", "full") != "full":
         options["codec"] = args.codec
@@ -116,6 +155,11 @@ def _info(args):
     manifest_path = path / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
+        if str(manifest.get("format", "")).startswith("inkling-stacked"):
+            print(json.dumps({
+                "path": str(path), "format": manifest["format"], **stacked_metadata(path, manifest),
+            }, indent=2, sort_keys=True))
+            return 0
         if str(manifest.get("format", "")).startswith("turbo4-packed"):
             print(json.dumps({
                 "path": str(path),
@@ -177,14 +221,16 @@ def _mlx_benchmark_result(args):
     started = time.perf_counter()
     path = resolve_path(args.model)
     fmt = detect_format(path)
-    if fmt != "inkling2-packed" and args.codec != "full":
+    if fmt not in ("inkling2-packed", "inkling-stacked-mac-v1") and args.codec != "full":
         raise ValueError("--codec latin requires an Inkling model")
-    if fmt != "qwen4-packed-1" and (args.top_k or args.seed is not None or args.draft_block_size is not None):
-        raise ValueError("--top-k, --seed and --draft-steps on MLX require a packed Qwen4 model")
+    if fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (args.top_k or args.seed is not None):
+        raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
+    if fmt != "qwen4-packed-1" and args.draft_block_size is not None:
+        raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
     rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv,
                       adapter=getattr(args, "adapter", None), adapter_q8=getattr(args, "adapter_q8", False),
                       codec=args.codec,
-                      **qwen4_load_kwargs(args))
+                      **qwen4_load_kwargs(args), **stacked_load_kwargs(args))
     with closing(rt.model) if hasattr(rt.model, "close") else nullcontext(rt.model) as model:
         load_seconds = time.perf_counter() - started
         inputs = _benchmark_prompt_ids(args, rt.tokenizer)
@@ -226,6 +272,7 @@ def _mlx_benchmark_result(args):
 def benchmark_result(args):
     validate_draft_args(args)
     validate_lora_args(args)
+    validate_stacked_args(args)
     if not 0 <= args.top_p <= 1 or args.top_k < 0:
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
@@ -312,6 +359,7 @@ def add_benchmark_command(sub):
     bench.add_argument("--global-kv", default=None, help="Qwen4 supports auto, bf16, q8_0, q4_0, host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM), with overrides including fp16, q8_0, k2v1, lm4_3")
     bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per chunk (Turbo4 defaults to 256, Qwen4 to 512)")
     add_qwen4_args(bench)
+    add_stacked_args(bench)
     bench.add_argument("--check-telemetry", action="store_true")
     bench.add_argument("--json", type=Path)
     bench.set_defaults(func=benchmark)

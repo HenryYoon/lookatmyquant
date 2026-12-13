@@ -51,8 +51,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from runtime_cuda.cli import (
-    add_drafter_args, add_lora_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs,
-    validate_draft_args, validate_lora_args,
+    add_drafter_args, add_lora_args, add_qwen4_args, add_stacked_args, add_vision_args, qwen4_load_kwargs,
+    stacked_load_kwargs, validate_draft_args, validate_lora_args, validate_stacked_args,
 )
 from runtime_cuda.qwen4.codec import PLETableResolutionError
 
@@ -1041,15 +1041,18 @@ class Engine:
             except Exception:
                 pass
             self._sched_future = None
-        m = getattr(self, "m", None)
-        if m is not None and hasattr(m, "close"):
+        # Let the last request release its cache before closing mapped weights.
+        ex = getattr(self, "_executor", None)
+        if ex is not None:
+            ex.shutdown(wait=True, cancel_futures=True)
+        m = getattr(getattr(self, "rt", None), "model", None)
+        if not hasattr(m, "close"):
+            m = getattr(self, "m", None)
+        if hasattr(m, "close"):
             try:
                 m.close()
             except Exception:
                 pass
-        ex = getattr(self, "_executor", None)
-        if ex is not None:
-            ex.shutdown(wait=True, cancel_futures=True)
 
     def _load(self, args: argparse.Namespace) -> None:
         import mlx.core as mx
@@ -1062,15 +1065,21 @@ class Engine:
         path = resolve_path(args.model)
         fmt = detect_format(path)
         self.fmt = fmt
-        if fmt != "qwen4-packed-1" and getattr(args, "seed", None) is not None:
-            raise ValueError("--seed on MLX requires a packed Qwen4 model")
+        if fmt not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and getattr(args, "seed", None) is not None:
+            raise ValueError("--seed on MLX requires a packed Qwen4 or stacked Inkling model")
         if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
             raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
         if fmt != "qwen4-packed-1" and args.prefill_chunk < -1:
             raise ValueError("--prefill-chunk must be -1, zero, or positive")
         t = time.perf_counter()
         is_qwen4 = fmt == "qwen4-packed-1"
-        options = qwen4_load_kwargs(args) if is_qwen4 else {"codec": getattr(args, "codec", "full")}
+        options = stacked_load_kwargs(args)
+        if is_qwen4 or fmt == "inkling-stacked-mac-v1":
+            options.update(qwen4_load_kwargs(args))
+        if not is_qwen4:
+            options["codec"] = getattr(args, "codec", "full")
+        if fmt == "inkling-stacked-mac-v1" and (getattr(args, "adapter", None) or getattr(args, "adapter_q8", False)):
+            raise ValueError("--adapter is unavailable for stacked Inkling")
         if fmt == "lamq" and getattr(args, "adapter", None):
             options["fastpath"] = False
         self.rt = Runtime.load(
@@ -1124,6 +1133,11 @@ class Engine:
                 raise SystemExit(f"tokenizer has no {s}; is this an Inkling-2 model?")
             self.ids[k] = i
         self.eos_ids = {self.ids["eos"]}
+        if fmt == "inkling-stacked-mac-v1":
+            self.prompt_cache = None
+            log(f"loaded {args.model} (stacked Inkling, single-stream) in {time.perf_counter() - t:.1f}s, "
+                f"{mx.get_active_memory() / 1e9:.2f} GB")
+            return
         cache_dir = getattr(args, "prompt_cache_dir", None)
         req_max_batch = max(1, int(getattr(args, "max_batch", 32)))
         kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
@@ -1244,6 +1258,8 @@ class Engine:
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         if fmt == "qwen4-packed-1":
             top_k = min(top_k, self.m.config.vocab_size)
+        elif fmt == "inkling-stacked-mac-v1":
+            top_k = min(top_k, self.m.lm_head.rows)
         elif fmt == "inkling2-packed":
             top_k = min(top_k, self.m.lm_head.order_mx.size)
         elif top_k or seed is not None:
@@ -1368,6 +1384,14 @@ class Engine:
                 job["tool_names"],
                 starts_in_think=(job["effort"] != "off"),
             )
+        elif getattr(self, "fmt", None) == "inkling-stacked-mac-v1":
+            from .inkling.stacked import stream_stacked
+
+            gen = stream_stacked(
+                self.m, ids, max_tokens=job["max_tokens"], eos_ids=self.eos_ids, temp=job["temp"],
+                top_p=job["top_p"], top_k=job["top_k"], seed=job.get("seed"), stats_out=stats,
+            )
+            parser = OutputParser(self.hf, self.ids, job["tool_names"])
         elif getattr(self, "fmt", "inkling2-packed") == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
@@ -2140,6 +2164,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
     add_qwen4_args(p)
+    add_stacked_args(p)
     add_vision_args(p)
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=8080)
@@ -2152,7 +2177,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
-    p.add_argument("--seed", type=int, help="sampling seed for Qwen4 or CUDA when a request sets none")
+    p.add_argument("--seed", type=int, help="sampling seed for Qwen4, stacked Inkling or CUDA when a request sets none")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
@@ -2180,6 +2205,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
 def serve(args: argparse.Namespace) -> int:
     validate_draft_args(args)
     validate_lora_args(args)
+    validate_stacked_args(args)
     api_key = os.environ.get("LAMQ_API_KEY")
     loopback = _is_loopback(args.host)
     if not loopback and not api_key:

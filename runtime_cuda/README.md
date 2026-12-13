@@ -24,6 +24,16 @@ A CUDA server request with `"reasoning_effort": "none"` asks the model to answer
 
 The native engine requires an NVIDIA driver for Ampere (SM 80) or newer. The Triton engine uses tuned GEMV for decode, packed tensor-core kernels where applicable for prefill, and a CUDA graph for greedy decode. See [GPU tuning coverage](inkling/tuning/COVERAGE.md) and [the upstream sync guide](SYNC.md). `python -m runtime_cuda.tune` runs the tuner on the current GPU.
 
+### Stacked 0.5 + 2-bit conditional streaming
+
+In v0.8.3, CUDA runs `inkling-stacked-mac-v1` bundles by adding 2-bit corrections to selected 0.5-bit experts. Choose `--memory-preset` from `0.6gb`, `1.6gb` (default), `2.1gb`, `3.4gb`, `all`, or `d24`.
+
+```sh
+python -m runtime_cuda benchmark "<stacked-model-path-or-repo>" --prompt "Why does ice float?" --memory-preset 1.6gb
+```
+
+Set the GPU expert cache with `--cache-mb` and the fraction of base experts kept on the GPU with `--hot-fraction`. The default preset budgets 9,200 MB of host memory for experts. Use `--cpu-cache-mb 0` to stream from disk or `--cpu-cold-compute` to run cache misses on the CPU. `--head-topk` controls how many tokens the model rescores, and `--no-prefetch` disables advance reads.
+
 ### Long context (`--global-kv k2v1`) and vocabulary slicing (`--codec latin`)
 
 On Inkling's Triton engine, `lamq` defaults to `--global-kv auto`. It keeps FP16 if the request's cache leaves at least 1.5 GiB of GPU memory for execution. When memory is tight, as it can be for long contexts on 16 GB GPUs, it selects two-tier `k2v1`. Pass `--global-kv fp16`, `--global-kv k2v1`, or another supported format to override the choice. You can also set `LAMQ_CUDA_GLOBAL_KV` or `LAMQ_GLOBAL_KV`.

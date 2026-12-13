@@ -3,7 +3,8 @@
 Supports all packed formats (`opgraph-packed-1` via `artifact.json`, including
 Qwen3.5-4B and Qwen3.8-27B with or without a DSpine drafter, `inkling2-packed`
 via `manifest.json` for Inkling-2-Mini 3.9GB–12.8GB with or without a 4-bit
-DSpark drafter, `turbo4-packed-1` via `manifest.json` for 4-bit speculative
+DSpark drafter, `inkling-stacked-mac-v1` for conditional expert streaming,
+`turbo4-packed-1` via `manifest.json` for 4-bit speculative
 Qwen3.5-4B Turbo4, and `lamq.json` exports such as Gemma 4 E2B) from either a
 local directory or a Hugging Face repository ID.
 
@@ -88,6 +89,8 @@ def detect_format(path: str | Path) -> str:
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
+        if mfmt.startswith("inkling-stacked"):
+            return "inkling-stacked-mac-v1"
         if mfmt.startswith("inkling2-packed"):
             return "inkling2-packed"
         if mfmt.startswith("turbo4-packed"):
@@ -99,7 +102,8 @@ def detect_format(path: str | Path) -> str:
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, or qwen4-packed-1), or lamq.json found in {directory}"
+        "no artifact.json, manifest.json (inkling2-packed, inkling-stacked-mac-v1, turbo4-packed-1, "
+        f"or qwen4-packed-1), or lamq.json found in {directory}"
     )
 
 
@@ -115,8 +119,15 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         return qwen4
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
-    config = json.loads((directory / "config.json").read_text())
-    text_cfg = config.get("text_config", config)
+    config_path = directory / "config.json"
+    if fmt == "inkling-stacked-mac-v1":
+        manifest = json.loads((directory / "manifest.json").read_text())
+        raw = manifest.get("model_config", {})
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        text_cfg = {**raw.get("text_config", raw), **config.get("text_config", config)}
+    else:
+        config = json.loads(config_path.read_text())
+        text_cfg = config.get("text_config", config)
     info: dict[str, Any] = {
         "path": str(directory),
         "format": fmt,
@@ -133,6 +144,16 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         info["matrices"] = len(matrices)
         info["separate_lm_head"] = any(
             name.endswith("lm_head.weight") for name in matrices
+        )
+    elif fmt == "inkling-stacked-mac-v1":
+        from runtime_cuda.inkling.stacked.presets import stacked_metadata
+
+        info.update(
+            manifest_format=manifest.get("format"),
+            n_routed_experts=text_cfg.get("n_routed_experts", text_cfg.get("num_experts")),
+            loop_passes=text_cfg.get("loop_config", {}).get("num_passes", text_cfg.get("loop_passes")),
+            separate_lm_head=True,
+            **stacked_metadata(directory, manifest),
         )
     elif fmt == "inkling2-packed":
         manifest = json.loads((directory / "manifest.json").read_text())
@@ -208,12 +229,26 @@ def load(
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
+    memory_preset: str | None = None,
+    cache_mb: float | None = None,
+    hot_fraction: float | None = None,
+    head_topk: int | None = None,
+    prefetch: bool = True,
+    cpu_cache_mb: float | None = None,
+    cpu_cold_compute: bool = False,
     adapter: str | Path | Sequence[str | Path] | None = None,
     adapter_q8: bool = False,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    from runtime_cuda.inkling.stacked.presets import validate_stacked_options
+
+    validate_stacked_options(
+        fmt == "inkling-stacked-mac-v1", mlx=True, memory_preset=memory_preset, cache_mb=cache_mb,
+        hot_fraction=hot_fraction, cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute,
+        head_topk=head_topk, prefetch=prefetch,
+    )
     if fmt in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
         raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
     if fmt == "qwen4-vision-1":
@@ -222,6 +257,20 @@ def load(
         from . import fast_q35
 
         pair = fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
+    elif fmt == "inkling-stacked-mac-v1":
+        from .inkling_codec import resolve_codec
+        from .inkling.stacked import load_inkling_stacked
+
+        if adapter is not None or adapter_q8:
+            raise ValueError("--adapter is unavailable for stacked Inkling")
+        if resolve_codec(codec) != "full":
+            raise ValueError("--codec latin is unavailable for stacked Inkling")
+        if router_mode is not None or ple_ram_mb or ple_table is not None:
+            raise ValueError("--router-mode, --ple-ram-mb and --ple-table require a Qwen4 model")
+        pair = load_inkling_stacked(
+            directory, memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
+            head_topk=head_topk, prefetch=prefetch, global_kv_mode=global_kv,
+        )
     elif fmt == "inkling2-packed":
         from .inkling import load_inkling
 
@@ -478,6 +527,13 @@ class Runtime:
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
         ple_table: str | Path | None = None,
+        memory_preset: str | None = None,
+        cache_mb: float | None = None,
+        hot_fraction: float | None = None,
+        head_topk: int | None = None,
+        prefetch: bool = True,
+        cpu_cache_mb: float | None = None,
+        cpu_cold_compute: bool = False,
         vision: str | Path | None = None,
         vision_mode: str = "auto",
         adapter: str | Path | Sequence[str | Path] | None = None,
@@ -488,11 +544,19 @@ class Runtime:
         fmt = detect_format(model_path)
         from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
+        stacked = dict(memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
+                       cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute, head_topk=head_topk,
+                       prefetch=prefetch)
+        if fmt == "inkling-stacked-mac-v1" and drafter not in (None, False, "none"):
+            raise ValueError("--drafter is unavailable for stacked Inkling")
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
             raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
         if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
             raise ValueError("Vision requires a Qwen4 packed text model")
         if fmt == "turbo4-packed-1":
+            from runtime_cuda.inkling.stacked.presets import validate_stacked_options
+
+            validate_stacked_options(False, mlx=True, **stacked)
             from .turbo4 import load_turbo4
 
             if drafter is False:
@@ -527,6 +591,7 @@ class Runtime:
             router_mode=router_mode,
             ple_ram_mb=ple_ram_mb,
             ple_table=ple_table,
+            **stacked,
             adapter=None if build_block else adapter,
             adapter_q8=adapter_q8,
         )
@@ -666,8 +731,8 @@ class Runtime:
         images: Sequence[Any] | None = None,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
-        if self.format != "qwen4-packed-1" and (top_k or seed is not None):
-            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 packed model")
+        if self.format not in ("qwen4-packed-1", "inkling-stacked-mac-v1") and (top_k or seed is not None):
+            raise ValueError("--top-k and --seed on MLX require a packed Qwen4 or stacked Inkling model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
@@ -682,9 +747,9 @@ class Runtime:
         if images and self.vision is None:
             raise ValueError("Image input requires a Qwen4 packed text model")
 
-        first_token_in_prefill = self.format in ("qwen4-packed-1", "turbo4-packed-1")
+        first_token_in_prefill = self.format in ("qwen4-packed-1", "turbo4-packed-1", "inkling-stacked-mac-v1")
         eos = _eos_ids(self.tokenizer, self.model_path if first_token_in_prefill else None)
-        native_stream = self.format in ("qwen4-packed-1", "turbo4-packed-1", "inkling2-packed")
+        native_stream = first_token_in_prefill or self.format == "inkling2-packed"
         drafting = use_drafter and self.drafter is not None and temp == 0.0
         if not native_stream and not drafting:
             for resp in self._mlx_generate(ids, max_tokens, temp, top_p, prefill_chunk):
@@ -713,6 +778,10 @@ class Runtime:
             vision_s = time.perf_counter() - before_vision
 
         decoder = _IncrementalDecoder(self.tokenizer)
+        # The MLX streaming detokenizer emits Inkling message markers literally.
+        # Keep them in the raw token stream, as the server parses these frames.
+        special_ids = (set(getattr(self.tokenizer, "all_special_ids", ()))
+                       if self.format == "inkling-stacked-mac-v1" else None)
         stats: dict[str, Any] = {}
         emitted_total = 0
         stopped = False
@@ -736,7 +805,7 @@ class Runtime:
                         break
                     kept.append(tid)
                 emitted_total += len(kept)
-                text = decoder.push(kept)
+                text = decoder.push([tid for tid in kept if tid not in special_ids] if special_ids else kept)
                 if kept or text:
                     yield Chunk(text=text, token_ids=kept, prompt_tokens=len(ids), generation_tokens=emitted_total)
                 if stopped:
@@ -792,6 +861,11 @@ class Runtime:
 
             return stream_qwen4(self.model, ids, top_k=top_k, seed=seed, drafter=drafter, draft_steps=draft_steps,
                                 prefill_chunk=prefill_chunk, **common, **(visual or {}))
+        if self.format == "inkling-stacked-mac-v1":
+            from .inkling.stacked import stream_stacked
+
+            return stream_stacked(self.model, ids, top_k=top_k, seed=seed,
+                                  max_thinking_tokens=max_thinking_tokens, **common)
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 

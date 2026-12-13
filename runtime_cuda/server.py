@@ -25,9 +25,9 @@ class Engine:
                 self.model.warn_native_kv_pressure(args.context)
             self.is_qwen4 = engine == "qwen4"
             self.is_inkling = engine not in ("qwen4", "lamq_torch", "turbo4")
-            self.supports_sampling_filters = engine in ("qwen4", "lamq_torch")
+            self.supports_sampling_filters = engine in ("qwen4", "lamq_torch", "inkling_stacked")
             if not self.supports_sampling_filters and (args.top_p != 1 or getattr(args, "top_k", 0)):
-                raise ValueError("--top-p and --top-k on CUDA require a Qwen4, LAMQ or opgraph model")
+                raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
             if self.is_inkling and getattr(args, "prefill_chunk", -1) not in (-1, None):
                 raise ValueError("--prefill-chunk on CUDA requires a Qwen4, Turbo4, LAMQ or opgraph model")
             self.ids = {}
@@ -152,7 +152,7 @@ class Engine:
         top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
         top_k = _number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True)
         if not self.supports_sampling_filters and (top_p != 1 or top_k):
-            raise RequestError(400, "top_p and top_k on CUDA require a Qwen4, LAMQ or opgraph model")
+            raise RequestError(400, "top_p and top_k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,

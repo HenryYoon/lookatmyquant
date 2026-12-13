@@ -92,7 +92,8 @@ def _attach_adapter(target, adapter):
 @contextmanager
 def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, drafter=None, codec="full",
                global_kv=None, router_mode=None, ple_ram_mb=0.0, ple_table: str | Path | None = None,
-               vision=None, vision_mode="auto", adapter=None):
+               vision=None, vision_mode="auto", adapter=None, memory_preset=None, cache_mb=None,
+               hot_fraction=None, cpu_cache_mb=None, cpu_cold_compute=False, head_topk=None, prefetch=True):
     """Open a packed CUDA decoder and tokenizer. Qwen4 resolves its companion on the first image by default."""
     import os
 
@@ -108,12 +109,58 @@ def open_model(path_or_repo, *, device="cuda", engine="auto", revision=None, dra
 
     manifest_path = path / "manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    from .inkling.stacked.presets import resolve_stacked_preset, validate_stacked_options
     from .qwen4.codec import QWEN4_MTP_REPO
+
+    is_stacked = str(manifest.get("format", "")).startswith("inkling-stacked")
+    stacked = dict(memory_preset=memory_preset, cache_mb=cache_mb, hot_fraction=hot_fraction,
+                   cpu_cache_mb=cpu_cache_mb, cpu_cold_compute=cpu_cold_compute, head_topk=head_topk,
+                   prefetch=prefetch)
+    validate_stacked_options(is_stacked, **stacked)
+    if is_stacked and drafter not in (None, False, "none"):
+        raise ValueError("--drafter is unavailable for stacked Inkling")
 
     if drafter in ("mtp", QWEN4_MTP_REPO) and not str(manifest.get("format", "")).startswith("qwen4-packed"):
         raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
     if (vision not in (None, "auto") or vision_mode != "auto") and not str(manifest.get("format", "")).startswith("qwen4-packed"):
         raise ValueError("Vision requires a Qwen4 packed text model")
+    if is_stacked:
+        if adapter is not None:
+            raise ValueError("--adapter is unavailable for stacked Inkling")
+        if engine == "native":
+            raise ValueError("Stacked Inkling requires --engine auto or triton on CUDA")
+        if eff_codec != "full":
+            raise ValueError("--codec latin is unavailable for stacked Inkling")
+        if selected_kv not in (None, "auto", "fp16"):
+            raise ValueError("Stacked Inkling on CUDA supports --global-kv auto or fp16")
+        if device == "cpu":
+            raise ValueError("Stacked Inkling requires a CUDA device")
+        if router_mode is not None or ple_ram_mb or ple_table is not None:
+            raise ValueError("--router-mode, --ple-ram-mb and --ple-table require a Qwen4 model")
+        preset = resolve_stacked_preset(manifest, **stacked)
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("PyTorch could not find an NVIDIA CUDA device")
+        from .inkling.stacked import Inkling2StackedCUDA
+        from .inkling.stacked.tokenizer import ensure_chat_template
+
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        ensure_chat_template(tokenizer)
+        eng = Inkling2StackedCUDA(
+            path, device=f"cuda:{ordinal}", hot_fraction=preset["hot_fraction"],
+            vram_cache_bytes=preset["cache_bytes"], cpu_cache_bytes=preset["cpu_cache_bytes"],
+            cpu_cold_compute=preset["cpu_cold_compute"], head_topk=preset["head_topk"],
+            prefetch=preset["prefetch"], gate_kind=preset["gate_kind"], gate_value=preset["gate_value"],
+        )
+        eng.active_memory_preset = preset["preset"]
+        loaded = LoadedModel(eng, path, path_or_repo, "inkling_stacked", ordinal)
+        try:
+            yield loaded, tokenizer
+        finally:
+            loaded.target = None
+            eng.close()
+        return
     if (path / "lamq.json").is_file() or (path / "artifact.json").is_file():
         import torch
         from .lamq_torch import load_lamq_torch
@@ -257,9 +304,9 @@ def eos_ids(model: LoadedModel, tokenizer) -> set[int]:
     if configured is None:
         configured = tokenizer.eos_token_id
     out = {configured} if isinstance(configured, int) else set(configured or ())
-    if model.engine in ("turbo4", "qwen4", "lamq_torch") and (model.path / "config.json").exists():
+    if model.engine in ("turbo4", "qwen4", "lamq_torch", "inkling_stacked") and (model.path / "config.json").exists():
         cfg = json.loads((model.path / "config.json").read_text())
-        cfg_eos = cfg.get("text_config", cfg).get("eos_token_id")
+        cfg_eos = cfg.get("text_config", cfg).get("eos_token_id", cfg.get("eos_token_id"))
         if isinstance(cfg_eos, int):
             out.add(cfg_eos)
         elif isinstance(cfg_eos, list):
@@ -451,23 +498,24 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
         ids = list(ids)
     if not ids or len(ids) + max_tokens - 1 > model.context_limit:
         raise ValueError("Prompt and generation exceed the context limit or are empty")
-    size = (
-        model.target.vocab_size
-        if model.engine == "turbo4"
-        else (
-            model.target.config.vocab_size
-            if model.engine in ("qwen4", "lamq_torch")
-            else (model.target.head.size if model.engine == "native" else model.target.order.numel())
-        )
-    )
+    if model.engine == "inkling_stacked":
+        size = model.target.embed.rows
+    elif model.engine == "turbo4":
+        size = model.target.vocab_size
+    elif model.engine in ("qwen4", "lamq_torch"):
+        size = model.target.config.vocab_size
+    elif model.engine == "native":
+        size = model.target.head.size
+    else:
+        size = model.target.order.numel()
     if any(not 0 <= token < size for token in ids) or blocked_token is not None and not 0 <= blocked_token < size:
         raise ValueError("Token ID outside the model vocabulary")
     if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
         raise ValueError("Temperature must be in [0, 2]")
     if type(top_p) not in (float, int) or not 0 <= top_p <= 1 or type(top_k) is not int or top_k < 0:
         raise ValueError("top_p must be in [0, 1] and top_k must be a nonnegative integer")
-    if model.engine not in ("qwen4", "lamq_torch") and (top_p != 1 or top_k):
-        raise ValueError("--top-p and --top-k on CUDA require a Qwen4, LAMQ or opgraph model")
+    if model.engine not in ("qwen4", "lamq_torch", "inkling_stacked") and (top_p != 1 or top_k):
+        raise ValueError("--top-p and --top-k on CUDA require a Qwen4, stacked Inkling, LAMQ or opgraph model")
     if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
         raise ValueError("Seed must be a 64-bit integer")
     if model.engine == "qwen4" and drafter is not None and (type(draft_block_size) is not int or draft_block_size < 1):
@@ -485,6 +533,13 @@ def stream_tokens(model, ids, *, max_tokens, eos_ids=(), blocked_token=None, dra
             raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
         tokens = _lamq_tokens(model.target, ids, max_tokens, eos, blocked_token, temperature, top_p, top_k,
                               seed, prefill_chunk)
+    elif model.engine == "inkling_stacked":
+        from .inkling.stacked import stream_stacked_cuda
+
+        tokens = stream_stacked_cuda(
+            model.target, ids, max_tokens=max_tokens, eos_ids=eos, blocked_token=blocked_token,
+            temperature=temperature, top_p=top_p, top_k=top_k, seed=seed, stats_out=stats,
+        )
     elif model.engine == "turbo4":
         tokens = model.target.stream_tokens(
             ids, max_tokens=max_tokens, eos_ids=eos,
